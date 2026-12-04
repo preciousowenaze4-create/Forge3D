@@ -1,0 +1,6 @@
+{
+  "name": "Apex Garage 3D",
+  "description": "Interactive 3D car showroom and GLB model previewer for building a 3D racing game.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
