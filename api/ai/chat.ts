@@ -1,6 +1,6 @@
 import type { IncomingMessage, ServerResponse } from 'http';
 import { handleGeminiChatRequest } from '../../lib/geminiService.js';
-import { verifyBearerToken } from '../../lib/authService.js';
+import { verifyRequestAuth } from '../../lib/authService.js';
 
 export const config = {
   api: {
@@ -61,7 +61,7 @@ export default async function handler(
     return;
   }
 
-  const session = verifyBearerToken(req.headers.authorization);
+  const session = verifyRequestAuth(req);
   if (!session) {
     res.statusCode = 401;
     res.end(JSON.stringify({ error: 'Please sign in first to use the AI Architect.' }));

@@ -1,14 +1,15 @@
 import type { IncomingMessage, ServerResponse } from 'http';
-import { verifyBearerToken } from '../../lib/authService.js';
+import { verifyRequestAuth } from '../../lib/authService.js';
 
 export default async function handler(req: IncomingMessage, res: ServerResponse) {
   res.setHeader('Content-Type', 'application/json');
+  res.setHeader('Cache-Control', 'no-store');
   if (req.method !== 'GET') {
     res.statusCode = 405;
     res.end(JSON.stringify({ error: 'Method not allowed' }));
     return;
   }
-  const session = verifyBearerToken(req.headers.authorization);
+  const session = verifyRequestAuth(req);
   if (!session) {
     res.statusCode = 401;
     res.end(JSON.stringify({ error: 'Unauthorized. Please sign in.' }));

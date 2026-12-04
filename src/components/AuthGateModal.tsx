@@ -2,7 +2,7 @@ import React, { useState } from 'react';
 import { Eye, EyeOff, Lock, Mail, User, CheckCircle2, AlertCircle, ArrowRight } from 'lucide-react';
 
 export interface AuthSession {
-  token: string;
+  token?: string;
   user: {
     id: string;
     email: string;
@@ -30,7 +30,7 @@ export const AuthGateModal: React.FC<AuthGateModalProps> = ({ onAuthenticated })
     setErrorMsg(null);
     setSuccessMsg(null);
 
-    const trimmedEmail = email.trim();
+    const trimmedEmail = email.trim().toLowerCase();
     if (!trimmedEmail || !password) {
       setErrorMsg('Please fill in your email and password.');
       return;
@@ -41,7 +41,7 @@ export const AuthGateModal: React.FC<AuthGateModalProps> = ({ onAuthenticated })
         setErrorMsg('Password must be at least 6 characters.');
         return;
       }
-      if (password !== confirmPassword) {
+      if (password.toLowerCase() !== confirmPassword.toLowerCase()) {
         setErrorMsg('Password and Confirm Password do not match.');
         return;
       }
@@ -50,6 +50,8 @@ export const AuthGateModal: React.FC<AuthGateModalProps> = ({ onAuthenticated })
       try {
         const res = await fetch('/api/auth/signup', {
           method: 'POST',
+          credentials: 'include',
+          cache: 'no-store',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
             name: name.trim(),
@@ -87,6 +89,8 @@ export const AuthGateModal: React.FC<AuthGateModalProps> = ({ onAuthenticated })
     try {
       const res = await fetch('/api/auth/login', {
         method: 'POST',
+        credentials: 'include',
+        cache: 'no-store',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ email: trimmedEmail, password }),
       });
@@ -96,7 +100,7 @@ export const AuthGateModal: React.FC<AuthGateModalProps> = ({ onAuthenticated })
         user?: { id: string; email: string; name: string };
         error?: string;
       };
-      if (!res.ok || !data.token || !data.user) {
+      if (!res.ok || !data.user) {
         setErrorMsg(data.error || 'Sign in failed. Please check your credentials.');
         return;
       }
@@ -212,6 +216,9 @@ export const AuthGateModal: React.FC<AuthGateModalProps> = ({ onAuthenticated })
                 onChange={(e) => setEmail(e.target.value)}
                 placeholder="you@example.com"
                 autoComplete="email"
+                autoCapitalize="none"
+                autoCorrect="off"
+                spellCheck={false}
                 className="flex-1 bg-transparent text-xs text-white placeholder:text-slate-600 focus:outline-none"
               />
             </div>
@@ -229,6 +236,9 @@ export const AuthGateModal: React.FC<AuthGateModalProps> = ({ onAuthenticated })
                 onChange={(e) => setPassword(e.target.value)}
                 placeholder="At least 6 characters"
                 autoComplete={tab === 'signup' ? 'new-password' : 'current-password'}
+                autoCapitalize="none"
+                autoCorrect="off"
+                spellCheck={false}
                 className="flex-1 bg-transparent text-xs text-white placeholder:text-slate-600 focus:outline-none"
               />
               <button
@@ -257,6 +267,9 @@ export const AuthGateModal: React.FC<AuthGateModalProps> = ({ onAuthenticated })
                   onChange={(e) => setConfirmPassword(e.target.value)}
                   placeholder="Re-enter your password"
                   autoComplete="new-password"
+                  autoCapitalize="none"
+                  autoCorrect="off"
+                  spellCheck={false}
                   className="flex-1 bg-transparent text-xs text-white placeholder:text-slate-600 focus:outline-none"
                 />
               </div>

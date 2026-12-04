@@ -220,8 +220,50 @@ export default function App() {
     0, 0, 0, 1,
   ]);
   const [authSession, setAuthSession] = useState<AuthSession | null>(null);
+  const [authChecked, setAuthChecked] = useState(false);
   const authTokenRef = useRef<string | null>(null);
   authTokenRef.current = authSession?.token ?? null;
+
+  useEffect(() => {
+    let active = true;
+    fetch('/api/auth/me', {
+      credentials: 'include',
+      cache: 'no-store',
+    })
+      .then(async (res) => {
+        if (!res.ok) return null;
+        const data = (await res.json()) as {
+          ok?: boolean;
+          user?: { id: string; email: string; name: string };
+        };
+        return data.ok && data.user ? { user: data.user } : null;
+      })
+      .then((session) => {
+        if (active && session) {
+          setAuthSession(session);
+        }
+      })
+      .catch(() => {})
+      .finally(() => {
+        if (active) setAuthChecked(true);
+      });
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  const handleSignOut = useCallback(async () => {
+    try {
+      await fetch('/api/auth/logout', {
+        method: 'POST',
+        credentials: 'include',
+        cache: 'no-store',
+      });
+    } catch {
+      // clear local state regardless
+    }
+    setAuthSession(null);
+  }, []);
 
   const [isDraggingFile, setIsDraggingFile] = useState(false);
   const [statusNotice, setStatusNotice] = useState<string | null>(null);
@@ -1597,6 +1639,8 @@ export default function App() {
       try {
         const res = await fetch('/api/ai/chat', {
           method: 'POST',
+          credentials: 'include',
+          cache: 'no-store',
           headers: {
             'Content-Type': 'application/json',
             ...(authTokenRef.current
@@ -1923,6 +1967,14 @@ export default function App() {
     </aside>
   );
 
+  if (!authChecked) {
+    return (
+      <div className="fixed inset-0 bg-[#0b0d11] flex items-center justify-center text-xs text-slate-400">
+        Loading Forge3D Studio…
+      </div>
+    );
+  }
+
   if (!authSession) {
     return <AuthGateModal onAuthenticated={setAuthSession} />;
   }
@@ -1989,7 +2041,7 @@ export default function App() {
               onToggleMute={handleToggleMute}
               onStopTracking={() => handleTrackObject(null, 'off')}
               onSaveNow={() => void handleSaveNow()}
-              onSignOut={() => setAuthSession(null)}
+              onSignOut={() => void handleSignOut()}
             />
           )}
 

@@ -1,5 +1,10 @@
 import type { IncomingMessage, ServerResponse } from 'http';
-import { handleLoginRequest } from '../../lib/authService.js';
+import {
+  formatAuthCookie,
+  handleLoginRequest,
+  isHttpsRequest,
+  SESSION_COOKIE_NAME,
+} from '../../lib/authService.js';
 
 async function readJsonBody(req: IncomingMessage & { body?: unknown }): Promise<unknown> {
   if (req.body !== undefined) {
@@ -41,7 +46,14 @@ export default async function handler(
   }
   try {
     const body = await readJsonBody(req);
-    const result = handleLoginRequest(body);
+    const result = await handleLoginRequest(body, req.headers.cookie);
+    if (result.sessionToken) {
+      const isHttps = isHttpsRequest(req);
+      res.setHeader(
+        'Set-Cookie',
+        formatAuthCookie(SESSION_COOKIE_NAME, result.sessionToken, isHttps),
+      );
+    }
     res.statusCode = result.status;
     res.end(JSON.stringify(result.payload));
   } catch {

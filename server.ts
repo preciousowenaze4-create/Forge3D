@@ -5,9 +5,13 @@ import { fileURLToPath } from 'url';
 import { createServer as createViteServer } from 'vite';
 import { handleGeminiChatRequest, isGeminiConfigured } from './lib/geminiService.js';
 import {
+  ACCOUNT_COOKIE_NAME,
+  formatAuthCookie,
   handleLoginRequest,
   handleSignupRequest,
-  verifyBearerToken,
+  isHttpsRequest,
+  SESSION_COOKIE_NAME,
+  verifyRequestAuth,
 } from './lib/authService.js';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -18,24 +22,48 @@ const isProd = process.env.NODE_ENV === 'production';
 
 async function startServer() {
   const app = express();
+  app.set('trust proxy', true);
   app.use(express.json({ limit: '12mb' }));
 
   app.get('/api/health', (_req: Request, res: Response) => {
     res.json({ ok: true, geminiConfigured: isGeminiConfigured() });
   });
 
-  app.post('/api/auth/signup', (req: Request, res: Response) => {
-    const result = handleSignupRequest(req.body);
+  app.post('/api/auth/signup', async (req: Request, res: Response) => {
+    const result = await handleSignupRequest(req.body, req.headers.cookie);
+    if (result.cookies?.[0]) {
+      const isHttps = isHttpsRequest(req);
+      res.setHeader(
+        'Set-Cookie',
+        formatAuthCookie(ACCOUNT_COOKIE_NAME, result.cookies[0], isHttps),
+      );
+    }
     res.status(result.status).json(result.payload);
   });
 
-  app.post('/api/auth/login', (req: Request, res: Response) => {
-    const result = handleLoginRequest(req.body);
+  app.post('/api/auth/login', async (req: Request, res: Response) => {
+    const result = await handleLoginRequest(req.body, req.headers.cookie);
+    if (result.sessionToken) {
+      const isHttps = isHttpsRequest(req);
+      res.setHeader(
+        'Set-Cookie',
+        formatAuthCookie(SESSION_COOKIE_NAME, result.sessionToken, isHttps),
+      );
+    }
     res.status(result.status).json(result.payload);
+  });
+
+  app.post('/api/auth/logout', (req: Request, res: Response) => {
+    const isHttps = isHttpsRequest(req);
+    res.setHeader(
+      'Set-Cookie',
+      formatAuthCookie(SESSION_COOKIE_NAME, '', isHttps, 0),
+    );
+    res.json({ ok: true });
   });
 
   app.get('/api/auth/me', (req: Request, res: Response) => {
-    const session = verifyBearerToken(req.headers.authorization);
+    const session = verifyRequestAuth(req);
     if (!session) {
       res.status(401).json({ error: 'Unauthorized. Please sign in.' });
       return;
@@ -44,7 +72,7 @@ async function startServer() {
   });
 
   app.post('/api/ai/chat', async (req: Request, res: Response) => {
-    const session = verifyBearerToken(req.headers.authorization);
+    const session = verifyRequestAuth(req);
     if (!session) {
       res.status(401).json({ error: 'Please sign in first to use the AI Architect.' });
       return;
