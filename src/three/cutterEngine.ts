@@ -10,10 +10,12 @@ import { STLLoader } from 'three/addons/loaders/STLLoader.js';
 import { MeshoptDecoder } from 'three/addons/libs/meshopt_decoder.module.js';
 import { UploadedAssetFormat } from '../types/scene';
 import {
+  CompressionLevel,
   CropBounds,
   DEFAULT_CROP_BOUNDS,
   ExportModelFormat,
   clipGeometryToCropBox,
+  compressBufferGeometry,
   exportSceneGroupToBlob,
   isFullCropBounds,
 } from './meshCutter';
@@ -55,6 +57,7 @@ export interface CutterFileSummary {
   isCropped: boolean;
   animeStyle: boolean;
   hasRigControls: boolean;
+  rigKind: 'vehicle' | 'house' | 'human' | 'custom';
   spinActive: boolean;
   doorsOpen: boolean;
   bonnetOpen: boolean;
@@ -88,10 +91,15 @@ interface UndoEntry {
 interface RigRuntimePivots {
   wheels: THREE.Object3D[];
   fans: THREE.Object3D[];
+  customSpins: { obj: THREE.Object3D; axis: 'x' | 'y' | 'z' }[];
   leftDoors: THREE.Object3D[];
   rightDoors: THREE.Object3D[];
   bonnet: THREE.Object3D | null;
   boot: THREE.Object3D | null;
+  humanArms: { left: THREE.Object3D | null; right: THREE.Object3D | null };
+  humanLegs: { left: THREE.Object3D | null; right: THREE.Object3D | null };
+  humanHead: THREE.Object3D | null;
+  walkPhase: number;
   doorBlend: number;
   bonnetBlend: number;
   bootBlend: number;
@@ -115,6 +123,7 @@ interface CutterFileRecord {
   animations: THREE.AnimationClip[];
   mixer: THREE.AnimationMixer | null;
   rig: RigRuntimePivots;
+  rigKind: 'vehicle' | 'house' | 'human' | 'custom';
   spinActive: boolean;
   doorsOpen: boolean;
   bonnetOpen: boolean;
@@ -220,13 +229,23 @@ function disposeThreeObject(root: THREE.Object3D): void {
   });
 }
 
-function detectRigPivots(root: THREE.Object3D): RigRuntimePivots {
+function detectRigPivots(root: THREE.Object3D): {
+  rig: RigRuntimePivots;
+  rigKind: 'vehicle' | 'house' | 'human' | 'custom';
+} {
   const wheels: THREE.Object3D[] = [];
   const fans: THREE.Object3D[] = [];
+  const customSpins: { obj: THREE.Object3D; axis: 'x' | 'y' | 'z' }[] = [];
   const leftDoors: THREE.Object3D[] = [];
   const rightDoors: THREE.Object3D[] = [];
   let bonnet: THREE.Object3D | null = null;
   let boot: THREE.Object3D | null = null;
+  let armL: THREE.Object3D | null = null;
+  let armR: THREE.Object3D | null = null;
+  let legL: THREE.Object3D | null = null;
+  let legR: THREE.Object3D | null = null;
+  let headPivot: THREE.Object3D | null = null;
+  let hasCeilingFan = false;
 
   root.traverse((obj) => {
     const n = obj.name || '';
@@ -234,6 +253,7 @@ function detectRigPivots(root: THREE.Object3D): RigRuntimePivots {
       wheels.push(obj);
     } else if (/^EngineFan_(L|R)$/i.test(n) || n === 'CeilingFanBlades') {
       fans.push(obj);
+      if (n === 'CeilingFanBlades') hasCeilingFan = true;
     } else if (n === 'Door_FL_Pivot' || n === 'Door_RL_Pivot' || n === 'Door_Main_Pivot') {
       leftDoors.push(obj);
     } else if (n === 'Door_FR_Pivot' || n === 'Door_RR_Pivot') {
@@ -242,19 +262,51 @@ function detectRigPivots(root: THREE.Object3D): RigRuntimePivots {
       bonnet = obj;
     } else if (n === 'BootPivot') {
       boot = obj;
+    } else if (n === 'Arm_L_Pivot') {
+      armL = obj;
+    } else if (n === 'Arm_R_Pivot') {
+      armR = obj;
+    } else if (n === 'Leg_L_Pivot') {
+      legL = obj;
+    } else if (n === 'Leg_R_Pivot') {
+      legR = obj;
+    } else if (n === 'Head_Pivot') {
+      headPivot = obj;
+    }
+
+    const spinAxis = obj.userData?.customSpinAxis as 'x' | 'y' | 'z' | undefined;
+    if (spinAxis === 'x' || spinAxis === 'y' || spinAxis === 'z') {
+      customSpins.push({ obj, axis: spinAxis });
     }
   });
 
+  const rigKind: 'vehicle' | 'house' | 'human' | 'custom' =
+    armL || legL
+      ? 'human'
+      : wheels.length > 0
+        ? 'vehicle'
+        : hasCeilingFan || root.getObjectByName('FoundationSlab')
+          ? 'house'
+          : 'custom';
+
   return {
-    wheels,
-    fans,
-    leftDoors,
-    rightDoors,
-    bonnet,
-    boot,
-    doorBlend: 0,
-    bonnetBlend: 0,
-    bootBlend: 0,
+    rigKind,
+    rig: {
+      wheels,
+      fans,
+      customSpins,
+      leftDoors,
+      rightDoors,
+      bonnet,
+      boot,
+      humanArms: { left: armL, right: armR },
+      humanLegs: { left: legL, right: legR },
+      humanHead: headPivot,
+      walkPhase: 0,
+      doorBlend: 0,
+      bonnetBlend: 0,
+      bootBlend: 0,
+    },
   };
 }
 
@@ -494,7 +546,7 @@ export class MeshCutterEngine {
       if (!rec.visible) return;
 
       if (rec.spinActive) {
-        if (rec.rig.wheels.length > 0 || rec.rig.fans.length > 0) {
+        if (rec.rig.wheels.length > 0 || rec.rig.fans.length > 0 || rec.rig.customSpins.length > 0) {
           keepTicking = true;
           for (const w of rec.rig.wheels) {
             w.rotation.x += dt * 7.5;
@@ -502,10 +554,32 @@ export class MeshCutterEngine {
           for (const f of rec.rig.fans) {
             f.rotation.z += dt * 16;
           }
+          for (const sp of rec.rig.customSpins) {
+            sp.obj.rotation[sp.axis] += dt * 6.0;
+          }
+        }
+        if (rec.rigKind === 'human' && (rec.rig.humanLegs.left || rec.rig.humanArms.left)) {
+          keepTicking = true;
+          rec.rig.walkPhase += dt * 4.2;
+          const swing = Math.sin(rec.rig.walkPhase) * 0.42;
+          if (rec.rig.humanLegs.left) rec.rig.humanLegs.left.rotation.x = swing;
+          if (rec.rig.humanLegs.right) rec.rig.humanLegs.right.rotation.x = -swing;
+          if (!rec.doorsOpen) {
+            if (rec.rig.humanArms.left) rec.rig.humanArms.left.rotation.x = -swing * 0.75;
+            if (rec.rig.humanArms.right) rec.rig.humanArms.right.rotation.x = swing * 0.75;
+          }
         }
         if (rec.mixer) {
           keepTicking = true;
           rec.mixer.update(dt);
+        }
+      } else if (rec.rigKind === 'human' && rec.rig.walkPhase !== 0) {
+        rec.rig.walkPhase = 0;
+        if (rec.rig.humanLegs.left) rec.rig.humanLegs.left.rotation.x = 0;
+        if (rec.rig.humanLegs.right) rec.rig.humanLegs.right.rotation.x = 0;
+        if (!rec.doorsOpen) {
+          if (rec.rig.humanArms.left) rec.rig.humanArms.left.rotation.x = 0;
+          if (rec.rig.humanArms.right) rec.rig.humanArms.right.rotation.x = 0;
         }
       }
 
@@ -519,13 +593,31 @@ export class MeshCutterEngine {
         for (const d of rec.rig.rightDoors) {
           d.rotation.y = rec.rig.doorBlend * 1.05;
         }
+        if (rec.rigKind === 'human') {
+          if (rec.rig.humanArms.left) {
+            rec.rig.humanArms.left.rotation.z = rec.rig.doorBlend * 1.4;
+          }
+          if (rec.rig.humanArms.right) {
+            rec.rig.humanArms.right.rotation.z = -rec.rig.doorBlend * 1.4;
+          }
+        }
       }
 
       const targetBonnet = rec.bonnetOpen ? 1 : 0;
-      if (rec.rig.bonnet && Math.abs(rec.rig.bonnetBlend - targetBonnet) > 0.004) {
+      if (Math.abs(rec.rig.bonnetBlend - targetBonnet) > 0.004) {
         rec.rig.bonnetBlend += (targetBonnet - rec.rig.bonnetBlend) * lerpSpeed;
         keepTicking = true;
-        rec.rig.bonnet.rotation.x = -rec.rig.bonnetBlend * 0.88;
+        if (rec.rig.bonnet) {
+          rec.rig.bonnet.rotation.x = -rec.rig.bonnetBlend * 0.88;
+        }
+      }
+
+      if (rec.rigKind === 'human' && rec.rig.humanHead) {
+        const headGoal = rec.bonnetOpen ? 0.52 : 0;
+        if (Math.abs(rec.rig.humanHead.rotation.y - headGoal) > 0.005) {
+          rec.rig.humanHead.rotation.y += (headGoal - rec.rig.humanHead.rotation.y) * lerpSpeed;
+          keepTicking = true;
+        }
       }
 
       const targetBoot = rec.bootOpen ? 1 : 0;
@@ -766,19 +858,26 @@ export class MeshCutterEngine {
       }
     });
 
-    const rig = detectRigPivots(root);
+    const detected = detectRigPivots(root);
+    const rig = detected.rig;
+    const rigKind = detected.rigKind;
     const hasCustomJoints =
       rig.wheels.length > 0 ||
       rig.fans.length > 0 ||
+      rig.customSpins.length > 0 ||
       rig.leftDoors.length > 0 ||
       rig.rightDoors.length > 0 ||
       Boolean(rig.bonnet) ||
-      Boolean(rig.boot);
+      Boolean(rig.boot) ||
+      Boolean(rig.humanArms.left) ||
+      Boolean(rig.humanLegs.left);
 
     let mixer: THREE.AnimationMixer | null = null;
-    // Play imported external GLB animations when present (and not already handled by procedural pivots)
     const nonRigClips = animations.filter(
-      (c) => !['SpinWheelsAndFans', 'OpenDoors', 'OpenBonnet', 'OpenBoot'].includes(c.name),
+      (c) =>
+        !['SpinWheelsAndFans', 'OpenDoors', 'OpenBonnet', 'OpenBoot', 'IdleAndWalk', 'RaiseArms', 'TurnHead'].includes(
+          c.name,
+        ),
     );
     if (nonRigClips.length > 0) {
       mixer = new THREE.AnimationMixer(rawModel);
@@ -809,7 +908,8 @@ export class MeshCutterEngine {
       animations,
       mixer,
       rig,
-      spinActive: hasCustomJoints || nonRigClips.length > 0,
+      rigKind,
+      spinActive: rigKind !== 'human' && (hasCustomJoints || nonRigClips.length > 0),
       doorsOpen: false,
       bonnetOpen: false,
       bootOpen: false,
@@ -835,7 +935,7 @@ export class MeshCutterEngine {
     if (this.files.size >= MAX_CUTTER_FILES) {
       throw new Error(`Maximum of ${MAX_CUTTER_FILES} files reached in workshop.`);
     }
-    const cleanName = result.blueprint.title || 'Anime_Forged_Model';
+    const cleanName = result.blueprint.title || 'Forged_3D_Model';
     const fileName = `${cleanName.toLowerCase().replace(/[^a-z0-9]+/g, '-')}.glb`;
     return this.mountModelIntoWorkbench(
       result.group,
@@ -846,6 +946,36 @@ export class MeshCutterEngine {
       animeStyle,
       true,
     );
+  }
+
+  public replaceWithRiggedForgeResult(
+    fileId: string,
+    result: RiggedForgeResult,
+    animeStyle: boolean,
+  ): CutterFileSummary {
+    const oldRec = this.files.get(fileId);
+    if (!oldRec) {
+      return this.addRiggedForgeResult(result, animeStyle);
+    }
+    const prevPos = oldRec.root.position.clone();
+    const prevRot = oldRec.root.rotation.clone();
+    const prevScale = oldRec.root.scale.clone();
+
+    this.removeFile(fileId);
+    const summary = this.addRiggedForgeResult(result, animeStyle);
+    const nextRec = this.files.get(summary.id);
+    if (nextRec) {
+      nextRec.root.position.copy(prevPos);
+      nextRec.root.rotation.copy(prevRot);
+      nextRec.root.scale.copy(prevScale);
+      nextRec.root.updateMatrixWorld(true);
+      this.refreshSelectionHelper();
+      this.focusFile(nextRec.id);
+      this.emitFiles();
+      this.requestRender();
+      return this.buildSummary(nextRec);
+    }
+    return summary;
   }
 
   public async addUploadedFile(
@@ -961,6 +1091,7 @@ export class MeshCutterEngine {
       isCropped: !isFullCropBounds(rec.cropBounds),
       animeStyle: rec.animeStyle,
       hasRigControls: rec.hasRigControls,
+      rigKind: rec.rigKind,
       spinActive: rec.spinActive,
       doorsOpen: rec.doorsOpen,
       bonnetOpen: rec.bonnetOpen,
@@ -1002,6 +1133,64 @@ export class MeshCutterEngine {
     if (patch.bonnetOpen !== undefined) rec.bonnetOpen = patch.bonnetOpen;
     if (patch.bootOpen !== undefined) rec.bootOpen = patch.bootOpen;
     this.emitFiles();
+    this.requestRender();
+  }
+
+  public updatePartMaterial(
+    fileId: string,
+    partId: string,
+    patch: { color?: string; metalness?: number; roughness?: number; emissiveIntensity?: number },
+  ): void {
+    const rec = this.files.get(fileId);
+    if (!rec) return;
+    const entry = rec.meshes.find((m) => m.partId === partId);
+    if (!entry) return;
+    const mats = Array.isArray(entry.mesh.material) ? entry.mesh.material : [entry.mesh.material];
+    mats.forEach((m, idx) => {
+      const std = m as THREE.MeshStandardMaterial;
+      if (!std) return;
+      if (patch.color && std.color) {
+        std.color.set(patch.color);
+      }
+      if (patch.metalness !== undefined && 'metalness' in std) {
+        std.metalness = patch.metalness;
+      }
+      if (patch.roughness !== undefined && 'roughness' in std) {
+        std.roughness = patch.roughness;
+      }
+      if (patch.emissiveIntensity !== undefined && std.emissive) {
+        if (patch.emissiveIntensity > 0 && patch.color) {
+          std.emissive.set(patch.color);
+        } else if (patch.emissiveIntensity === 0) {
+          std.emissive.setHex(0x000000);
+        }
+        std.emissiveIntensity = patch.emissiveIntensity;
+        entry.baseEmissive[idx] = {
+          color: std.emissive.getHex(),
+          intensity: patch.emissiveIntensity,
+        };
+      }
+      std.needsUpdate = true;
+    });
+    this.requestRender();
+  }
+
+  public nudgeSubPartPosition(
+    fileId: string,
+    partId: string,
+    dx: number,
+    dy: number,
+    dz: number,
+  ): void {
+    const rec = this.files.get(fileId);
+    if (!rec) return;
+    const entry = rec.meshes.find((m) => m.partId === partId);
+    if (!entry) return;
+    entry.mesh.position.x = round2(entry.mesh.position.x + dx);
+    entry.mesh.position.y = round2(entry.mesh.position.y + dy);
+    entry.mesh.position.z = round2(entry.mesh.position.z + dz);
+    entry.mesh.updateMatrixWorld(true);
+    this.refreshSelectionHelper();
     this.requestRender();
   }
 
@@ -1272,6 +1461,50 @@ export class MeshCutterEngine {
     rec.cropBounds = { ...DEFAULT_CROP_BOUNDS };
     rec.hiddenPartIds.clear();
     this.rebuildMeshesForState(rec);
+  }
+
+  public compressFile(fileId: string, level: CompressionLevel): { before: number; after: number } | null {
+    const rec = this.files.get(fileId);
+    if (!rec) return null;
+
+    let before = 0;
+    let after = 0;
+    stripAnimeOutlines(rec.root);
+
+    for (const entry of rec.meshes) {
+      if (!entry.mesh.visible || rec.hiddenPartIds.has(entry.partId)) continue;
+      const curPos = entry.mesh.geometry.getAttribute('position');
+      const curIdx = entry.mesh.geometry.getIndex();
+      const curTris = curIdx
+        ? Math.floor(curIdx.count / 3)
+        : curPos
+          ? Math.floor(curPos.count / 3)
+          : 0;
+      before += curTris;
+
+      const compressed = compressBufferGeometry(entry.mesh.geometry, level);
+      if (entry.mesh.geometry !== entry.origGeo) {
+        entry.mesh.geometry.dispose();
+      }
+      entry.mesh.geometry = compressed;
+      const newPos = compressed.getAttribute('position');
+      const newIdx = compressed.getIndex();
+      const newTris = newIdx
+        ? Math.floor(newIdx.count / 3)
+        : newPos
+          ? Math.floor(newPos.count / 3)
+          : 0;
+      after += newTris;
+      entry.origTriangleCount = newTris;
+
+      if (rec.animeStyle) {
+        rebuildAnimeOutlineForMesh(entry.mesh);
+      }
+    }
+
+    this.emitFiles();
+    this.requestRender();
+    return { before, after };
   }
 
   public toggleSaveFile(fileId: string, saved?: boolean): void {

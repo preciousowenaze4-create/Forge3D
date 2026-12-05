@@ -17,6 +17,7 @@ import {
   Layers,
   Magnet,
   Maximize2,
+  Minimize2,
   MousePointerClick,
   Move,
   Pause,
@@ -25,6 +26,7 @@ import {
   RotateCcw,
   RotateCw,
   Scissors,
+  Search,
   Send,
   Sparkles,
   Trash2,
@@ -43,6 +45,7 @@ import {
   MeshCutterEngine,
 } from '../three/cutterEngine';
 import {
+  CompressionLevel,
   CropBounds,
   DEFAULT_CROP_BOUNDS,
   ExportModelFormat,
@@ -52,8 +55,11 @@ import {
 import { buildRiggedModelFromBlueprint } from '../three/riggedForgeBuilder';
 import { AxisGizmoWidget } from './AxisGizmoWidget';
 import { CutterAiForgePanel } from './CutterAiForgePanel';
+import { CutterVaultPanel } from './CutterVaultPanel';
 
 const CUTTER_UPLOAD_INPUT_ID = 'forge-cutter-upload-input';
+
+export type StudioDockTab = 'preview' | 'chat' | 'vault' | 'cut' | 'join';
 
 const SUPPORTED_CUTTER_EXTS = new Set([
   'glb',
@@ -97,8 +103,9 @@ export const MeshCutterStudio: React.FC<MeshCutterStudioProps> = ({
   const [selectedFileId, setSelectedFileId] = useState<string | null>(null);
   const [selectedPartId, setSelectedPartId] = useState<string | null>(null);
   const [tool, setTool] = useState<CutterTool>('move');
-  const [panelMode, setPanelMode] = useState<'forge' | 'cut' | 'move'>('forge');
-  const [cutMethod, setCutMethod] = useState<'slice' | 'parts'>('slice');
+  const [activeTab, setActiveTab] = useState<StudioDockTab>('chat');
+  const [cutSubMode, setCutSubMode] = useState<'slice' | 'parts' | 'compress'>('slice');
+  const [compressResult, setCompressResult] = useState<string | null>(null);
   const [draftCrop, setDraftCrop] = useState<CropBounds>({ ...DEFAULT_CROP_BOUNDS });
   const [exportFormat, setExportFormat] = useState<ExportModelFormat>('glb');
   const [nudgeStep, setNudgeStep] = useState<number>(0.5);
@@ -109,7 +116,7 @@ export const MeshCutterStudio: React.FC<MeshCutterStudioProps> = ({
   const [zoomPct, setZoomPct] = useState(100);
   const [cameraQuat, setCameraQuat] = useState<[number, number, number, number]>([0, 0, 0, 1]);
 
-  const showNotice = useCallback((msg: string, ms = 2600) => {
+  const showNotice = useCallback((msg: string, ms = 2500) => {
     setNotice(msg);
     window.setTimeout(() => {
       setNotice((curr) => (curr === msg ? null : curr));
@@ -140,7 +147,6 @@ export const MeshCutterStudio: React.FC<MeshCutterStudioProps> = ({
 
   const selectedFile = files.find((f) => f.id === selectedFileId) ?? null;
 
-  // Keep draftCrop synced when switching between files
   useEffect(() => {
     if (selectedFile) {
       setDraftCrop({ ...selectedFile.cropBounds });
@@ -155,11 +161,10 @@ export const MeshCutterStudio: React.FC<MeshCutterStudioProps> = ({
     }
   }, [selectedFileId, selectedFile?.cropBounds, files.length]);
 
-  // Sync tap-part mode in Three.js engine when user opens Tap Part to Cut
   useEffect(() => {
-    const tapActive = panelMode === 'cut' && cutMethod === 'parts';
+    const tapActive = activeTab === 'cut' && cutSubMode === 'parts';
     engineRef.current?.setTapPartMode(tapActive);
-  }, [panelMode, cutMethod]);
+  }, [activeTab, cutSubMode]);
 
   const handleUploadFiles = useCallback(
     async (fileList: FileList | File[]) => {
@@ -168,13 +173,13 @@ export const MeshCutterStudio: React.FC<MeshCutterStudioProps> = ({
 
       const remainingSlots = MAX_CUTTER_FILES - engine.getFileCount();
       if (remainingSlots <= 0) {
-        showNotice(`Limit of ${MAX_CUTTER_FILES} files reached. Remove one to add more.`, 3200);
+        showNotice(`Limit of ${MAX_CUTTER_FILES} files reached.`, 3000);
         return;
       }
 
       const valid = Array.from(fileList).filter((f) => detectFormat(f.name) !== null);
       if (valid.length === 0) {
-        showNotice('Supported files: .glb, .gltf, .obj, .fbx, .stl, .png, .jpg', 3200);
+        showNotice('Supported: .glb, .gltf, .obj, .fbx, .stl, .png, .jpg', 3000);
         return;
       }
 
@@ -191,25 +196,23 @@ export const MeshCutterStudio: React.FC<MeshCutterStudioProps> = ({
           await engine.addUploadedFile(file.name, buffer, fmt, file.type || 'image/png');
           loadedCount += 1;
         }
-        if (valid.length > remainingSlots) {
+        if (loadedCount > 0) {
+          if (activeTab === 'chat' || activeTab === 'vault') {
+            setActiveTab('cut');
+          }
           showNotice(
-            `Loaded ${loadedCount} file(s). Max ${MAX_CUTTER_FILES} files allowed in workshop.`,
-            3400,
-          );
-        } else if (loadedCount > 0) {
-          showNotice(
-            `Loaded ${loadedCount} file${loadedCount > 1 ? 's' : ''} — cut or drag, then tap Save Part`,
-            3000,
+            `Loaded ${loadedCount} file${loadedCount > 1 ? 's' : ''}! Slice, compress, or save.`,
+            2800,
           );
         }
       } catch (err) {
         const msg = err instanceof Error ? err.message : 'Failed to load file.';
-        showNotice(msg, 3600);
+        showNotice(msg, 3400);
       } finally {
         setIsBusy(false);
       }
     },
-    [showNotice],
+    [activeTab, showNotice],
   );
 
   const handleFileInput = (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -247,26 +250,41 @@ export const MeshCutterStudio: React.FC<MeshCutterStudioProps> = ({
   const handleApplyCrop = () => {
     if (!selectedFileId) return;
     engineRef.current?.applyCrop(selectedFileId, draftCrop);
-    showNotice('Cut applied! You can Undo, cut more, or Save & Download.');
+    showNotice('Cut applied! You can Undo, compress, or download.');
   };
 
-  const handleExportDownload = async (onlySelected = false) => {
+  const handleCompress = (level: CompressionLevel) => {
+    if (!selectedFileId) return;
+    const stats = engineRef.current?.compressFile(selectedFileId, level);
+    if (stats) {
+      const pct =
+        stats.before > 0
+          ? Math.max(0, Math.round(((stats.before - stats.after) / stats.before) * 100))
+          : 0;
+      const msg = `${stats.before.toLocaleString()} → ${stats.after.toLocaleString()} tris (${pct}% lighter)`;
+      setCompressResult(msg);
+      showNotice(`Compressed: ${msg}`, 3200);
+    }
+  };
+
+  const handleExportDownload = async (onlySelected = false, forcedFormat?: ExportModelFormat) => {
     const engine = engineRef.current;
     if (!engine || files.length === 0) return;
+    const fmt = forcedFormat ?? exportFormat;
     setIsBusy(true);
     try {
       const baseName =
         onlySelected && selectedFile
-          ? `${selectedFile.name}-cut`
+          ? `${selectedFile.name}-edited`
           : files.length > 1
             ? `joined-${files.length}-models`
-            : `${files[0].name}-cut`;
-      const { blob, filename } = await engine.exportJoinedModel(exportFormat, {
+            : `${files[0].name}-edited`;
+      const { blob, filename } = await engine.exportJoinedModel(fmt, {
         onlyFileId: onlySelected && selectedFile ? selectedFile.id : undefined,
         baseName,
       });
       triggerBlobDownload(blob, filename);
-      showNotice(`Downloaded ${filename}`, 3200);
+      showNotice(`Downloaded ${filename}`, 3000);
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Export failed.';
       showNotice(msg, 3400);
@@ -294,22 +312,22 @@ export const MeshCutterStudio: React.FC<MeshCutterStudioProps> = ({
   };
 
   const handleForgedBlueprint = useCallback(
-    (bp: ForgeBlueprint, animeStyle: boolean) => {
+    (bp: ForgeBlueprint, animeStyle: boolean, replaceCurrent: boolean) => {
       const engine = engineRef.current;
       if (!engine) return;
       try {
         const rigged = buildRiggedModelFromBlueprint(bp);
-        const summary = engine.addRiggedForgeResult(rigged, animeStyle);
-        showNotice(
-          `Forged #${summary.fileNumber} "${summary.name}"! Try Doors, Bonnet, Boot or Cut & Shorten.`,
-          3400,
-        );
+        const summary =
+          replaceCurrent && selectedFileId
+            ? engine.replaceWithRiggedForgeResult(selectedFileId, rigged, animeStyle)
+            : engine.addRiggedForgeResult(rigged, animeStyle);
+        showNotice(`Built #${summary.fileNumber} "${summary.name}"`, 2600);
       } catch (err) {
         const msg = err instanceof Error ? err.message : 'Could not build forged model.';
         showNotice(msg, 3400);
       }
     },
-    [showNotice],
+    [selectedFileId, showNotice],
   );
 
   const handleLoadedRemoteGlb = useCallback(
@@ -323,7 +341,7 @@ export const MeshCutterStudio: React.FC<MeshCutterStudioProps> = ({
         'model/gltf-binary',
         animeStyle,
       );
-      showNotice(`Loaded #${summary.fileNumber} onto workbench!`, 2800);
+      showNotice(`Loaded #${summary.fileNumber}`, 2400);
     },
     [showNotice],
   );
@@ -358,11 +376,13 @@ export const MeshCutterStudio: React.FC<MeshCutterStudioProps> = ({
   const selectedPart =
     selectedFile?.parts.find((p) => p.partId === selectedPartId) ?? null;
 
+  const isWide = isDesktop || isLandscape;
+  const showSideDrawer = activeTab === 'cut' || activeTab === 'join';
+  const showChatSplitPreview = activeTab === 'chat' && isWide;
+  const showViewport = activeTab === 'preview' || showSideDrawer || showChatSplitPreview;
+
   return (
-    <div
-      style={{ paddingBottom: 'var(--sab)' }}
-      className="w-full h-full flex flex-col bg-[#080d14] text-slate-100 overflow-hidden select-none"
-    >
+    <div className="w-full h-full flex flex-col bg-[#080d14] text-slate-100 overflow-hidden select-none">
       {/* NO accept attribute so iOS Safari Files allows picking .glb/.gltf/.obj/.fbx/.stl */}
       <input
         id={CUTTER_UPLOAD_INPUT_ID}
@@ -372,526 +392,501 @@ export const MeshCutterStudio: React.FC<MeshCutterStudioProps> = ({
         className="sr-only"
       />
 
-      {/* Distinct Workshop Header (Swipe right on header or tap Back to return to Builder) */}
+      {/* Safe-Area Top Header (Respects iPhone notch / PWA status bar!) */}
       <header
         onTouchStart={handleHeaderTouchStart}
         onTouchEnd={handleHeaderTouchEnd}
-        style={{ paddingLeft: 'var(--sal)', paddingRight: 'max(0.75rem, var(--sar))' }}
-        className="h-12 shrink-0 bg-[#0b131e] border-b border-cyan-500/25 px-2.5 flex items-center justify-between gap-2 z-20"
+        style={{
+          paddingTop: 'var(--sat)',
+          paddingLeft: 'max(0.5rem, var(--sal))',
+          paddingRight: 'max(0.5rem, var(--sar))',
+        }}
+        className="shrink-0 bg-[#0b131e] border-b border-cyan-500/20 z-20"
       >
-        <div className="flex items-center gap-2 min-w-0">
-          <button
-            type="button"
-            onClick={onBackToBuilder}
-            className="inline-flex items-center gap-1.5 px-2.5 h-8 rounded-lg bg-[#131f2e] hover:bg-[#1a2a3e] border border-white/12 text-xs font-semibold text-slate-200 cursor-pointer shrink-0"
-            title="Return to AI Chat & Scene Builder"
-          >
-            <ArrowLeft className="w-3.5 h-3.5 text-cyan-400" />
-            <span className="hidden sm:inline">Back to Builder</span>
-            <span className="sm:hidden">Builder</span>
-          </button>
-
-          <div className="flex items-center gap-2 min-w-0">
-            <div className="w-7 h-7 rounded-lg bg-cyan-500/15 border border-cyan-400/35 flex items-center justify-center shrink-0">
-              <Scissors className="w-3.5 h-3.5 text-cyan-300" />
-            </div>
-            <div className="min-w-0">
-              <h1
-                className="text-xs sm:text-sm font-bold text-white truncate leading-tight"
-                style={{ fontFamily: 'var(--font-display)' }}
-              >
-                3D Cutter &amp; Joiner
-              </h1>
-            </div>
-          </div>
-
-          <span className="px-2 py-0.5 rounded-md bg-cyan-500/12 border border-cyan-400/25 text-[11px] font-mono text-cyan-200 shrink-0">
-            {files.length}/{MAX_CUTTER_FILES}
-          </span>
-        </div>
-
-        <div className="flex items-center gap-1.5 shrink-0">
-          <label
-            htmlFor={CUTTER_UPLOAD_INPUT_ID}
-            className={`inline-flex items-center gap-1.5 px-2.5 h-8 rounded-lg text-xs font-bold cursor-pointer transition-colors ${
-              files.length >= MAX_CUTTER_FILES
-                ? 'bg-slate-700 text-slate-400 pointer-events-none'
-                : 'bg-cyan-500 hover:bg-cyan-400 text-slate-950'
-            }`}
-          >
-            <Plus className="w-3.5 h-3.5" />
-            <span>Upload</span>
-            <span className="hidden md:inline">({MAX_CUTTER_FILES - files.length} left)</span>
-          </label>
-
-          {files.length > 0 && (
+        <div className="h-10 flex items-center justify-between gap-2">
+          <div className="flex items-center gap-1.5 min-w-0">
             <button
               type="button"
-              disabled={isBusy || visibleCount === 0}
-              onClick={() => void handleExportDownload(false)}
-              className="inline-flex items-center gap-1.5 px-2.5 h-8 rounded-lg bg-amber-500 hover:bg-amber-400 disabled:opacity-45 text-slate-950 text-xs font-bold cursor-pointer shrink-0"
-              title="Download joined or cut model right now"
+              onClick={onBackToBuilder}
+              className="inline-flex items-center gap-1 px-2 h-7 rounded-lg bg-[#142030] hover:bg-[#1b2c42] border border-white/12 text-[11px] font-semibold text-slate-200 cursor-pointer shrink-0"
+              title="Return to Game Builder"
             >
-              <Download className="w-3.5 h-3.5" />
-              <span className="hidden sm:inline">
-                {files.length > 1 ? 'Join & Download' : 'Download'}
-              </span>
-              <span className="uppercase font-mono text-[10px]">.{exportFormat}</span>
+              <ArrowLeft className="w-3 h-3 text-cyan-400" />
+              <span>Builder</span>
             </button>
-          )}
+
+            <span
+              className="text-xs font-bold text-white truncate"
+              style={{ fontFamily: 'var(--font-display)' }}
+            >
+              3D Studio
+            </span>
+
+            <span className="px-1.5 py-0.5 rounded bg-cyan-500/12 border border-cyan-400/25 text-[10px] font-mono text-cyan-200 shrink-0">
+              {files.length}/{MAX_CUTTER_FILES}
+            </span>
+          </div>
+
+          <div className="flex items-center gap-1.5 shrink-0">
+            <label
+              htmlFor={CUTTER_UPLOAD_INPUT_ID}
+              className={`inline-flex items-center gap-1 px-2 h-7 rounded-lg text-[11px] font-bold cursor-pointer ${
+                files.length >= MAX_CUTTER_FILES
+                  ? 'bg-slate-700 text-slate-400 pointer-events-none'
+                  : 'bg-cyan-500 hover:bg-cyan-400 text-slate-950'
+              }`}
+            >
+              <Plus className="w-3 h-3" />
+              <span>Upload</span>
+            </label>
+
+            {files.length > 0 && (
+              <button
+                type="button"
+                disabled={isBusy || visibleCount === 0}
+                onClick={() => void handleExportDownload(false)}
+                className="inline-flex items-center gap-1 px-2 h-7 rounded-lg bg-amber-500 hover:bg-amber-400 disabled:opacity-45 text-slate-950 text-[11px] font-bold cursor-pointer shrink-0"
+                title="Download active or joined model"
+              >
+                <Download className="w-3 h-3" />
+                <span className="uppercase font-mono text-[10px]">.{exportFormat}</span>
+              </button>
+            )}
+          </div>
         </div>
       </header>
 
-      {/* Main Split Area: Left Workshop Panel + Right 3D Workbench */}
+      {/* Main Content Stage */}
       <div
-        className={`flex-1 min-h-0 flex overflow-hidden ${
-          isLandscape ? 'flex-row' : 'flex-col-reverse'
+        className={`flex-1 min-h-0 flex overflow-hidden relative ${
+          isWide ? 'flex-row' : 'flex-col-reverse'
         }`}
       >
-        {/* Workshop Controls Sidebar */}
-        <aside
-          style={{ paddingLeft: 'var(--sal)' }}
-          className={
-            isDesktop
-              ? 'w-[370px] shrink-0 h-full border-r border-cyan-500/15 bg-[#0b111a] flex flex-col min-h-0'
-              : isLandscape
-                ? 'w-[44%] min-w-[270px] shrink-0 h-full border-r border-cyan-500/15 bg-[#0b111a] flex flex-col min-h-0'
-                : 'w-full h-[53%] shrink-0 border-t border-cyan-500/15 bg-[#0b111a] flex flex-col min-h-0'
-          }
-        >
-          {/* Uploaded Files Strip (Up to 20 files + Save Part button) */}
-          <div className="p-2.5 border-b border-white/10 space-y-2 shrink-0 bg-[#0d1520]">
-            <div className="flex items-center justify-between gap-2">
-              <span className="text-[11px] font-semibold uppercase tracking-wider text-cyan-300/90 flex items-center gap-1.5">
-                <Layers className="w-3.5 h-3.5" />
-                <span>Parts ({files.length}/20)</span>
-                {savedCount > 0 && (
-                  <span className="text-[10px] font-mono text-emerald-400">
-                    · {savedCount} saved
-                  </span>
-                )}
-              </span>
-
-              <label
-                htmlFor={CUTTER_UPLOAD_INPUT_ID}
-                className="text-[11px] font-semibold text-cyan-300 hover:text-cyan-200 flex items-center gap-1 cursor-pointer"
-              >
-                <Plus className="w-3 h-3" />
-                <span>Add File</span>
-              </label>
-            </div>
-
-            {files.length === 0 ? (
-              <div className="rounded-xl border border-dashed border-cyan-500/30 bg-[#091019] p-3 text-center">
-                <p className="text-xs text-slate-300">
-                  Upload 1 to 20 3D files, cut or shorten parts, drag near each other, save &amp; download joined.
-                </p>
-              </div>
-            ) : (
-              <div className="flex items-center gap-1.5 overflow-x-auto pb-1">
-                {files.map((f) => {
-                  const active = f.id === selectedFileId;
-                  return (
-                    <div
-                      key={f.id}
-                      onClick={() => engineRef.current?.selectFile(f.id)}
-                      className={`shrink-0 flex items-center gap-1.5 pl-2 pr-1.5 py-1.5 rounded-xl border text-xs cursor-pointer transition-colors ${
-                        active
-                          ? 'bg-cyan-500/18 border-cyan-400 text-white'
-                          : 'bg-[#121c2a] border-white/10 text-slate-300 hover:border-white/25'
-                      }`}
-                    >
-                      <span
-                        className={`w-2 h-2 rounded-full shrink-0 ${
-                          f.saved ? 'bg-emerald-400' : 'bg-amber-400'
-                        }`}
-                        title={f.saved ? 'Part saved' : 'Not saved yet'}
-                      />
-                      <span className="font-mono text-[11px] text-cyan-300">
-                        #{f.fileNumber}
-                      </span>
-                      <span className="max-w-[85px] truncate font-medium">{f.name}</span>
-                      <button
-                        type="button"
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          engineRef.current?.toggleVisibleFile(f.id);
-                        }}
-                        className="p-0.5 text-slate-400 hover:text-white cursor-pointer"
-                        title={f.visible ? 'Hide part' : 'Show part'}
-                      >
-                        {f.visible ? (
-                          <Eye className="w-3 h-3" />
-                        ) : (
-                          <EyeOff className="w-3 h-3 text-slate-600" />
-                        )}
-                      </button>
-                      <button
-                        type="button"
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          engineRef.current?.removeFile(f.id);
-                        }}
-                        className="p-0.5 text-slate-400 hover:text-red-400 cursor-pointer"
-                        title="Remove file"
-                      >
-                        <Trash2 className="w-3 h-3" />
-                      </button>
-                    </div>
-                  );
-                })}
-              </div>
-            )}
-
-            {/* Save Part + Upload Next quick bar for selected file */}
-            {selectedFile && (
-              <div className="flex items-center gap-1.5">
-                <button
-                  type="button"
-                  onClick={() => {
-                    const nextSaved = !selectedFile.saved;
-                    engineRef.current?.toggleSaveFile(selectedFile.id, nextSaved);
-                    if (nextSaved) {
-                      showNotice(
-                        `Saved #${selectedFile.fileNumber} ${selectedFile.name}! Upload another file or join now.`,
-                        3000,
-                      );
-                    }
-                  }}
-                  className={`flex-1 h-8 px-2.5 rounded-lg text-xs font-bold flex items-center justify-center gap-1.5 border cursor-pointer transition-colors ${
-                    selectedFile.saved
-                      ? 'bg-emerald-500/20 border-emerald-400/50 text-emerald-200'
-                      : 'bg-amber-500 hover:bg-amber-400 border-amber-400 text-slate-950'
-                  }`}
-                >
-                  <Check className="w-3.5 h-3.5" />
-                  <span>
-                    {selectedFile.saved
-                      ? `Saved #${selectedFile.fileNumber} ✓`
-                      : `Save Part #${selectedFile.fileNumber}`}
-                  </span>
-                </button>
-
-                <label
-                  htmlFor={CUTTER_UPLOAD_INPUT_ID}
-                  className="h-8 px-2.5 rounded-lg bg-[#152233] hover:bg-[#1c2d42] border border-cyan-400/35 text-xs font-semibold text-cyan-200 flex items-center gap-1 cursor-pointer shrink-0"
-                  title="Upload next file to join with this part"
-                >
-                  <Upload className="w-3.5 h-3.5" />
-                  <span>+ Next</span>
-                </label>
-              </div>
-            )}
+        {/* Full-Screen Vault Search View */}
+        {activeTab === 'vault' && (
+          <div className="w-full h-full min-h-0 flex flex-col">
+            <CutterVaultPanel
+              onLoadedRemoteGlb={handleLoadedRemoteGlb}
+              onSwitchToPreview={() => setActiveTab('preview')}
+              onNotice={showNotice}
+            />
           </div>
+        )}
 
-          {/* Primary Tool Tabs: AI Forge | Cut & Shorten | Move & Join */}
-          <div className="px-2.5 py-2 border-b border-white/10 grid grid-cols-3 gap-1 shrink-0">
-            <button
-              type="button"
-              onClick={() => setPanelMode('forge')}
-              className={`h-8 rounded-lg text-[11px] font-bold flex items-center justify-center gap-1 cursor-pointer transition-colors ${
-                panelMode === 'forge'
-                  ? 'bg-amber-500 text-slate-950'
-                  : 'bg-[#121b27] text-slate-300 hover:text-white border border-white/8'
-              }`}
-            >
-              <Sparkles className="w-3.5 h-3.5" />
-              <span>AI Forge</span>
-            </button>
-            <button
-              type="button"
-              onClick={() => setPanelMode('cut')}
-              className={`h-8 rounded-lg text-[11px] font-bold flex items-center justify-center gap-1 cursor-pointer transition-colors ${
-                panelMode === 'cut'
-                  ? 'bg-cyan-500 text-slate-950'
-                  : 'bg-[#121b27] text-slate-300 hover:text-white border border-white/8'
-              }`}
-            >
-              <Scissors className="w-3.5 h-3.5" />
-              <span>Cut</span>
-            </button>
-            <button
-              type="button"
-              onClick={() => setPanelMode('move')}
-              className={`h-8 rounded-lg text-[11px] font-bold flex items-center justify-center gap-1 cursor-pointer transition-colors ${
-                panelMode === 'move'
-                  ? 'bg-cyan-500 text-slate-950'
-                  : 'bg-[#121b27] text-slate-300 hover:text-white border border-white/8'
-              }`}
-            >
-              <Move className="w-3.5 h-3.5" />
-              <span>Move/Join</span>
-            </button>
-          </div>
-
-          {/* Scrollable Tool Content */}
+        {/* AI Photo-to-3D Chat View (Full height on Portrait, Left 48% on Landscape/Desktop) */}
+        {activeTab === 'chat' && (
           <div
             className={
-              panelMode === 'forge'
-                ? 'flex-1 min-h-0 flex flex-col p-2.5 overflow-hidden'
-                : 'flex-1 min-h-0 overflow-y-auto p-2.5 space-y-3'
+              isWide
+                ? 'w-[48%] max-w-[480px] shrink-0 h-full border-r border-cyan-500/15 flex flex-col min-h-0'
+                : 'w-full h-full flex flex-col min-h-0'
             }
           >
-            {panelMode === 'forge' ? (
-              <CutterAiForgePanel
-                onForgedBlueprint={handleForgedBlueprint}
-                onLoadedRemoteGlb={handleLoadedRemoteGlb}
-                onNotice={showNotice}
-              />
-            ) : !selectedFile ? (
-              <div className="h-full flex flex-col items-center justify-center text-center py-6 px-3 space-y-3">
-                <Box className="w-9 h-9 text-cyan-400/70" />
-                <div className="space-y-1">
-                  <p className="text-xs font-semibold text-white">No file selected yet</p>
-                  <p className="text-[11px] text-slate-400">
-                    Upload a GLB/GLTF/OBJ/FBX/STL file, or open AI Forge to turn any photo into an animated anime 3D model.
-                  </p>
-                </div>
-                <div className="flex items-center gap-2 flex-wrap justify-center">
-                  <label
-                    htmlFor={CUTTER_UPLOAD_INPUT_ID}
-                    className="px-3.5 py-2 rounded-xl bg-cyan-500 hover:bg-cyan-400 text-slate-950 text-xs font-bold flex items-center gap-1.5 cursor-pointer"
-                  >
-                    <Upload className="w-3.5 h-3.5" />
-                    <span>Choose Files</span>
-                  </label>
-                  <button
-                    type="button"
-                    onClick={() => setPanelMode('forge')}
-                    className="px-3.5 py-2 rounded-xl bg-amber-500 hover:bg-amber-400 text-slate-950 text-xs font-bold flex items-center gap-1.5 cursor-pointer"
-                  >
-                    <Sparkles className="w-3.5 h-3.5" />
-                    <span>AI Photo Forge</span>
-                  </button>
-                </div>
-              </div>
-            ) : panelMode === 'cut' ? (
-              <div className="space-y-3">
-                {/* Sub-mode switcher: Slice / Shorten vs Tap Part */}
-                <div className="grid grid-cols-2 gap-1 p-0.5 rounded-xl bg-[#070b11] border border-white/10">
-                  <button
-                    type="button"
-                    onClick={() => setCutMethod('slice')}
-                    className={`py-1.5 rounded-lg text-[11px] font-semibold cursor-pointer ${
-                      cutMethod === 'slice'
-                        ? 'bg-[#172334] text-cyan-300 border border-cyan-500/35'
-                        : 'text-slate-400 hover:text-white'
-                    }`}
-                  >
-                    Slice / Shorten Box
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setCutMethod('parts')}
-                    className={`py-1.5 rounded-lg text-[11px] font-semibold cursor-pointer flex items-center justify-center gap-1 ${
-                      cutMethod === 'parts'
-                        ? 'bg-[#172334] text-rose-300 border border-rose-400/35'
-                        : 'text-slate-400 hover:text-white'
-                    }`}
-                  >
-                    <MousePointerClick className="w-3 h-3" />
-                    <span>Tap Part ({selectedFile.parts.length})</span>
-                  </button>
-                </div>
+            <CutterAiForgePanel
+              onForgedBlueprint={handleForgedBlueprint}
+              onLoadedRemoteGlb={handleLoadedRemoteGlb}
+              onSwitchTab={(tab) => setActiveTab(tab)}
+              onDownloadActiveGlb={() => handleExportDownload(true, 'glb')}
+              onNotice={showNotice}
+            />
+          </div>
+        )}
 
-                {/* Undo + Reset Actions */}
+        {/* Cut / Compress or Join Drawer */}
+        {showSideDrawer && (
+          <aside
+            style={{ paddingLeft: 'var(--sal)' }}
+            className={
+              isWide
+                ? 'w-[340px] lg:w-[370px] shrink-0 h-full border-r border-cyan-500/15 bg-[#0b111a] flex flex-col min-h-0'
+                : 'w-full h-[54%] shrink-0 border-t border-cyan-500/15 bg-[#0b111a] flex flex-col min-h-0'
+            }
+          >
+            {/* Compact Files Strip (#1..20) */}
+            <div className="px-2.5 py-2 border-b border-white/10 space-y-1.5 shrink-0 bg-[#0d1520]">
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-[10px] font-bold uppercase tracking-wider text-cyan-300/90 flex items-center gap-1">
+                  <Layers className="w-3 h-3" />
+                  <span>Files ({files.length}/20)</span>
+                  {savedCount > 0 && (
+                    <span className="text-emerald-400">· {savedCount} saved</span>
+                  )}
+                </span>
+                <label
+                  htmlFor={CUTTER_UPLOAD_INPUT_ID}
+                  className="text-[11px] font-semibold text-cyan-300 hover:text-cyan-200 flex items-center gap-1 cursor-pointer"
+                >
+                  <Plus className="w-3 h-3" />
+                  <span>Add File</span>
+                </label>
+              </div>
+
+              {files.length > 0 && (
+                <div className="flex items-center gap-1.5 overflow-x-auto pb-0.5">
+                  {files.map((f) => {
+                    const active = f.id === selectedFileId;
+                    return (
+                      <div
+                        key={f.id}
+                        onClick={() => engineRef.current?.selectFile(f.id)}
+                        className={`shrink-0 flex items-center gap-1 pl-2 pr-1 py-1 rounded-lg border text-[11px] cursor-pointer transition-colors ${
+                          active
+                            ? 'bg-cyan-500/18 border-cyan-400 text-white'
+                            : 'bg-[#121c2a] border-white/10 text-slate-300'
+                        }`}
+                      >
+                        <span
+                          className={`w-1.5 h-1.5 rounded-full shrink-0 ${
+                            f.saved ? 'bg-emerald-400' : 'bg-amber-400'
+                          }`}
+                        />
+                        <span className="font-mono text-[10px] text-cyan-300">#{f.fileNumber}</span>
+                        <span className="max-w-[78px] truncate font-medium">{f.name}</span>
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            engineRef.current?.toggleVisibleFile(f.id);
+                          }}
+                          className="p-0.5 text-slate-400 hover:text-white cursor-pointer"
+                        >
+                          {f.visible ? (
+                            <Eye className="w-3 h-3" />
+                          ) : (
+                            <EyeOff className="w-3 h-3 text-slate-600" />
+                          )}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            engineRef.current?.removeFile(f.id);
+                          }}
+                          className="p-0.5 text-slate-400 hover:text-red-400 cursor-pointer"
+                        >
+                          <Trash2 className="w-3 h-3" />
+                        </button>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+
+              {selectedFile && (
                 <div className="flex items-center gap-1.5">
                   <button
                     type="button"
-                    disabled={!selectedFile.canUndo}
-                    onClick={() => engineRef.current?.undoFileEdit(selectedFile.id)}
-                    className="flex-1 h-8 rounded-lg bg-[#131d2b] hover:bg-[#1a283b] disabled:opacity-35 border border-white/10 text-xs font-semibold text-slate-200 flex items-center justify-center gap-1 cursor-pointer"
-                  >
-                    <Undo2 className="w-3.5 h-3.5 text-cyan-400" />
-                    <span>Undo Cut</span>
-                  </button>
-                  <button
-                    type="button"
-                    disabled={!selectedFile.canReset && isFullCropBounds(draftCrop)}
                     onClick={() => {
-                      setDraftCrop({ ...DEFAULT_CROP_BOUNDS });
-                      engineRef.current?.previewCropBox(selectedFile.id, DEFAULT_CROP_BOUNDS);
-                      engineRef.current?.resetFileCuts(selectedFile.id);
+                      const nextSaved = !selectedFile.saved;
+                      engineRef.current?.toggleSaveFile(selectedFile.id, nextSaved);
+                      if (nextSaved) {
+                        showNotice(`Saved #${selectedFile.fileNumber}! Upload more or join.`, 2500);
+                      }
                     }}
-                    className="flex-1 h-8 rounded-lg bg-[#131d2b] hover:bg-[#1a283b] disabled:opacity-35 border border-white/10 text-xs font-semibold text-slate-200 flex items-center justify-center gap-1 cursor-pointer"
+                    className={`flex-1 h-7 px-2 rounded-lg text-[11px] font-bold flex items-center justify-center gap-1 border cursor-pointer ${
+                      selectedFile.saved
+                        ? 'bg-emerald-500/20 border-emerald-400/50 text-emerald-200'
+                        : 'bg-amber-500 hover:bg-amber-400 border-amber-400 text-slate-950'
+                    }`}
                   >
-                    <RotateCcw className="w-3.5 h-3.5 text-amber-400" />
-                    <span>Reset All</span>
+                    <Check className="w-3 h-3" />
+                    <span>
+                      {selectedFile.saved
+                        ? `Saved #${selectedFile.fileNumber}`
+                        : `Save #${selectedFile.fileNumber}`}
+                    </span>
                   </button>
+                  <label
+                    htmlFor={CUTTER_UPLOAD_INPUT_ID}
+                    className="h-7 px-2.5 rounded-lg bg-[#152233] hover:bg-[#1c2d42] border border-cyan-400/35 text-[11px] font-semibold text-cyan-200 flex items-center gap-1 cursor-pointer shrink-0"
+                  >
+                    <Upload className="w-3 h-3" />
+                    <span>+ Next</span>
+                  </label>
                 </div>
+              )}
+            </div>
 
-                {cutMethod === 'slice' ? (
-                  <div className="space-y-2.5 bg-[#101824] border border-white/10 rounded-xl p-2.5">
-                    <div className="flex items-center justify-between text-[11px]">
-                      <span className="font-semibold text-slate-200">
-                        Shorten &amp; Trim Edges
-                      </span>
-                      <span className="font-mono text-cyan-300">
-                        {selectedFile.boxSize[0]}×{selectedFile.boxSize[1]}×{selectedFile.boxSize[2]}m
-                      </span>
-                    </div>
-
-                    {/* Length / X Axis */}
-                    <div className="space-y-1">
-                      <div className="flex justify-between text-[11px] text-slate-300">
-                        <span>Width (Left / Right)</span>
-                        <span className="font-mono text-cyan-300">
-                          {Math.round(draftCrop.minX * 100)}% – {Math.round(draftCrop.maxX * 100)}%
-                        </span>
-                      </div>
-                      <div className="grid grid-cols-2 gap-2">
-                        <input
-                          type="range"
-                          min={0}
-                          max={0.95}
-                          step={0.01}
-                          value={draftCrop.minX}
-                          onChange={(e) => updateCropAxis('minX', parseFloat(e.target.value))}
-                          className="w-full accent-cyan-400"
-                          title="Cut Left Side"
-                        />
-                        <input
-                          type="range"
-                          min={0.05}
-                          max={1}
-                          step={0.01}
-                          value={draftCrop.maxX}
-                          onChange={(e) => updateCropAxis('maxX', parseFloat(e.target.value))}
-                          className="w-full accent-cyan-400"
-                          title="Cut Right Side"
-                        />
-                      </div>
-                    </div>
-
-                    {/* Height / Y Axis */}
-                    <div className="space-y-1">
-                      <div className="flex justify-between text-[11px] text-slate-300">
-                        <span>Height (Bottom / Top)</span>
-                        <span className="font-mono text-cyan-300">
-                          {Math.round(draftCrop.minY * 100)}% – {Math.round(draftCrop.maxY * 100)}%
-                        </span>
-                      </div>
-                      <div className="grid grid-cols-2 gap-2">
-                        <input
-                          type="range"
-                          min={0}
-                          max={0.95}
-                          step={0.01}
-                          value={draftCrop.minY}
-                          onChange={(e) => updateCropAxis('minY', parseFloat(e.target.value))}
-                          className="w-full accent-cyan-400"
-                          title="Cut Bottom"
-                        />
-                        <input
-                          type="range"
-                          min={0.05}
-                          max={1}
-                          step={0.01}
-                          value={draftCrop.maxY}
-                          onChange={(e) => updateCropAxis('maxY', parseFloat(e.target.value))}
-                          className="w-full accent-cyan-400"
-                          title="Shorten Top"
-                        />
-                      </div>
-                    </div>
-
-                    {/* Depth / Z Axis */}
-                    <div className="space-y-1">
-                      <div className="flex justify-between text-[11px] text-slate-300">
-                        <span>Depth (Back / Front)</span>
-                        <span className="font-mono text-cyan-300">
-                          {Math.round(draftCrop.minZ * 100)}% – {Math.round(draftCrop.maxZ * 100)}%
-                        </span>
-                      </div>
-                      <div className="grid grid-cols-2 gap-2">
-                        <input
-                          type="range"
-                          min={0}
-                          max={0.95}
-                          step={0.01}
-                          value={draftCrop.minZ}
-                          onChange={(e) => updateCropAxis('minZ', parseFloat(e.target.value))}
-                          className="w-full accent-cyan-400"
-                          title="Shorten Back"
-                        />
-                        <input
-                          type="range"
-                          min={0.05}
-                          max={1}
-                          step={0.01}
-                          value={draftCrop.maxZ}
-                          onChange={(e) => updateCropAxis('maxZ', parseFloat(e.target.value))}
-                          className="w-full accent-cyan-400"
-                          title="Shorten Front"
-                        />
-                      </div>
-                    </div>
-
+            {/* Scrollable Body for Cut or Join */}
+            <div className="flex-1 min-h-0 overflow-y-auto p-2.5 space-y-2.5">
+              {!selectedFile ? (
+                <div className="h-full flex flex-col items-center justify-center text-center py-4 px-3 space-y-2.5">
+                  <Box className="w-8 h-8 text-cyan-400/70" />
+                  <p className="text-xs text-slate-300">
+                    Upload a 3D file (.glb, .obj, .fbx, .stl) to cut, compress, or join up to 20 files.
+                  </p>
+                  <label
+                    htmlFor={CUTTER_UPLOAD_INPUT_ID}
+                    className="px-3.5 py-1.5 rounded-xl bg-cyan-500 hover:bg-cyan-400 text-slate-950 text-xs font-bold flex items-center gap-1.5 cursor-pointer"
+                  >
+                    <Upload className="w-3.5 h-3.5" />
+                    <span>Choose 3D Files</span>
+                  </label>
+                </div>
+              ) : activeTab === 'cut' ? (
+                <div className="space-y-2.5">
+                  {/* Cut / Tap Part / Compress Sub-tabs */}
+                  <div className="grid grid-cols-3 gap-1 p-0.5 rounded-xl bg-[#070b11] border border-white/10">
                     <button
                       type="button"
-                      disabled={!draftDiffers}
-                      onClick={handleApplyCrop}
-                      className="w-full h-9 rounded-lg bg-cyan-500 hover:bg-cyan-400 disabled:opacity-40 text-slate-950 text-xs font-bold flex items-center justify-center gap-1.5 cursor-pointer"
+                      onClick={() => setCutSubMode('slice')}
+                      className={`py-1 rounded-lg text-[10px] font-bold cursor-pointer ${
+                        cutSubMode === 'slice'
+                          ? 'bg-[#172334] text-cyan-300 border border-cyan-500/35'
+                          : 'text-slate-400 hover:text-white'
+                      }`}
                     >
-                      <Scissors className="w-3.5 h-3.5" />
-                      <span>Apply Cut to #{selectedFile.fileNumber}</span>
+                      Slice Box
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setCutSubMode('parts')}
+                      className={`py-1 rounded-lg text-[10px] font-bold cursor-pointer ${
+                        cutSubMode === 'parts'
+                          ? 'bg-[#172334] text-rose-300 border border-rose-400/35'
+                          : 'text-slate-400 hover:text-white'
+                      }`}
+                    >
+                      Tap ({selectedFile.parts.length})
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setCutSubMode('compress')}
+                      className={`py-1 rounded-lg text-[10px] font-bold cursor-pointer ${
+                        cutSubMode === 'compress'
+                          ? 'bg-[#172334] text-amber-300 border border-amber-400/35'
+                          : 'text-slate-400 hover:text-white'
+                      }`}
+                    >
+                      Compress
                     </button>
                   </div>
-                ) : (
-                  <div className="space-y-2 bg-[#101824] border border-white/10 rounded-xl p-2.5">
-                    <p className="text-[11px] text-slate-300">
-                      Tap directly on any piece of <span className="text-cyan-300 font-semibold">#{selectedFile.fileNumber}</span> in 3D or select below to remove unwanted parts:
-                    </p>
 
-                    {selectedPart && selectedPart.visible && (
-                      <div className="p-2 rounded-lg bg-rose-500/15 border border-rose-400/40 flex items-center justify-between gap-2">
-                        <div className="min-w-0">
-                          <div className="text-xs font-bold text-rose-200 truncate">
-                            {selectedPart.name}
+                  {cutSubMode === 'slice' && (
+                    <div className="space-y-2 bg-[#101824] border border-white/10 rounded-xl p-2">
+                      <div className="flex items-center justify-between text-[10px]">
+                        <span className="font-semibold text-slate-200">Shorten &amp; Slice</span>
+                        <span className="font-mono text-cyan-300">
+                          {selectedFile.boxSize[0]}×{selectedFile.boxSize[1]}×{selectedFile.boxSize[2]}m
+                        </span>
+                      </div>
+
+                      {(
+                        [
+                          ['Width (L / R)', 'minX', 'maxX'],
+                          ['Height (B / T)', 'minY', 'maxY'],
+                          ['Depth (Back / Front)', 'minZ', 'maxZ'],
+                        ] as [string, keyof CropBounds, keyof CropBounds][]
+                      ).map(([label, minK, maxK]) => (
+                        <div key={minK} className="space-y-0.5">
+                          <div className="flex justify-between text-[10px] text-slate-300">
+                            <span>{label}</span>
+                            <span className="font-mono text-cyan-300">
+                              {Math.round(draftCrop[minK] * 100)}% – {Math.round(draftCrop[maxK] * 100)}%
+                            </span>
                           </div>
-                          <div className="text-[10px] font-mono text-rose-300/80">
-                            {selectedPart.triangleCount.toLocaleString()} tris
+                          <div className="grid grid-cols-2 gap-1.5">
+                            <input
+                              type="range"
+                              min={0}
+                              max={0.95}
+                              step={0.01}
+                              value={draftCrop[minK]}
+                              onChange={(e) => updateCropAxis(minK, parseFloat(e.target.value))}
+                              className="w-full accent-cyan-400"
+                            />
+                            <input
+                              type="range"
+                              min={0.05}
+                              max={1}
+                              step={0.01}
+                              value={draftCrop[maxK]}
+                              onChange={(e) => updateCropAxis(maxK, parseFloat(e.target.value))}
+                              className="w-full accent-cyan-400"
+                            />
                           </div>
                         </div>
+                      ))}
+
+                      <div className="flex items-center gap-1.5 pt-1">
                         <button
                           type="button"
-                          onClick={() =>
-                            engineRef.current?.removeSubPart(selectedFile.id, selectedPart.partId)
-                          }
-                          className="px-2.5 py-1.5 rounded-lg bg-rose-500 hover:bg-rose-400 text-white text-xs font-bold shrink-0 cursor-pointer"
+                          disabled={!draftDiffers}
+                          onClick={handleApplyCrop}
+                          className="flex-1 h-8 rounded-lg bg-cyan-500 hover:bg-cyan-400 disabled:opacity-40 text-slate-950 text-[11px] font-bold flex items-center justify-center gap-1 cursor-pointer"
                         >
-                          Remove Part
+                          <Scissors className="w-3 h-3" />
+                          <span>Apply Cut</span>
+                        </button>
+                        <button
+                          type="button"
+                          disabled={!selectedFile.canUndo}
+                          onClick={() => engineRef.current?.undoFileEdit(selectedFile.id)}
+                          className="h-8 px-2.5 rounded-lg bg-[#142030] disabled:opacity-35 border border-white/10 text-[11px] font-semibold text-slate-200 cursor-pointer"
+                          title="Undo"
+                        >
+                          <Undo2 className="w-3.5 h-3.5 text-cyan-400" />
+                        </button>
+                        <button
+                          type="button"
+                          disabled={!selectedFile.canReset && isFullCropBounds(draftCrop)}
+                          onClick={() => {
+                            setDraftCrop({ ...DEFAULT_CROP_BOUNDS });
+                            engineRef.current?.previewCropBox(selectedFile.id, DEFAULT_CROP_BOUNDS);
+                            engineRef.current?.resetFileCuts(selectedFile.id);
+                          }}
+                          className="h-8 px-2.5 rounded-lg bg-[#142030] disabled:opacity-35 border border-white/10 text-[11px] font-semibold text-slate-200 cursor-pointer"
+                          title="Reset All"
+                        >
+                          <RotateCcw className="w-3.5 h-3.5 text-amber-400" />
                         </button>
                       </div>
-                    )}
+                    </div>
+                  )}
 
-                    <div className="max-h-48 overflow-y-auto space-y-1 pr-0.5">
-                      {selectedFile.parts.map((part) => {
-                        const isSel = part.partId === selectedPartId;
-                        return (
+                  {cutSubMode === 'parts' && (
+                    <div className="space-y-2 bg-[#101824] border border-white/10 rounded-xl p-2">
+                      {selectedPart && selectedPart.visible && (
+                        <div className="p-2 rounded-lg bg-[#09111b] border border-cyan-400/40 space-y-1.5">
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="text-[11px] font-bold text-white truncate">
+                              {selectedPart.name}
+                            </span>
+                            <button
+                              type="button"
+                              onClick={() =>
+                                engineRef.current?.removeSubPart(selectedFile.id, selectedPart.partId)
+                              }
+                              className="px-2 py-1 rounded bg-rose-500 hover:bg-rose-400 text-white text-[10px] font-bold shrink-0 cursor-pointer"
+                            >
+                              Cut Part
+                            </button>
+                          </div>
+
+                          <div className="flex items-center gap-1 flex-wrap">
+                            <input
+                              type="color"
+                              defaultValue="#cbd5e1"
+                              onChange={(e) =>
+                                engineRef.current?.updatePartMaterial(
+                                  selectedFile.id,
+                                  selectedPart.partId,
+                                  { color: e.target.value },
+                                )
+                              }
+                              className="w-6 h-6 rounded bg-transparent border border-white/20 cursor-pointer shrink-0"
+                            />
+                            {[
+                              { label: 'Gloss', metalness: 0.55, roughness: 0.16, emissive: 0 },
+                              { label: 'Chrome', metalness: 0.96, roughness: 0.12, emissive: 0 },
+                              { label: 'Matte', metalness: 0.08, roughness: 0.85, emissive: 0 },
+                              { label: 'Glow', metalness: 0.2, roughness: 0.2, emissive: 1.5 },
+                            ].map((finish) => (
+                              <button
+                                key={finish.label}
+                                type="button"
+                                onClick={() =>
+                                  engineRef.current?.updatePartMaterial(
+                                    selectedFile.id,
+                                    selectedPart.partId,
+                                    {
+                                      metalness: finish.metalness,
+                                      roughness: finish.roughness,
+                                      emissiveIntensity: finish.emissive,
+                                    },
+                                  )
+                                }
+                                className="px-1.5 py-0.5 rounded bg-[#152234] border border-white/10 text-[10px] font-semibold text-slate-200 cursor-pointer"
+                              >
+                                {finish.label}
+                              </button>
+                            ))}
+                          </div>
+
+                          <div className="grid grid-cols-4 gap-1">
+                            <button
+                              type="button"
+                              onClick={() =>
+                                engineRef.current?.nudgeSubPartPosition(
+                                  selectedFile.id,
+                                  selectedPart.partId,
+                                  0,
+                                  0.08,
+                                  0,
+                                )
+                              }
+                              className="py-1 rounded bg-[#142030] text-[10px] font-semibold text-cyan-200 cursor-pointer"
+                            >
+                              ↑ Up
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() =>
+                                engineRef.current?.nudgeSubPartPosition(
+                                  selectedFile.id,
+                                  selectedPart.partId,
+                                  0,
+                                  -0.08,
+                                  0,
+                                )
+                              }
+                              className="py-1 rounded bg-[#142030] text-[10px] font-semibold text-amber-200 cursor-pointer"
+                            >
+                              ↓ Down
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() =>
+                                engineRef.current?.nudgeSubPartPosition(
+                                  selectedFile.id,
+                                  selectedPart.partId,
+                                  -0.08,
+                                  0,
+                                  0,
+                                )
+                              }
+                              className="py-1 rounded bg-[#142030] text-[10px] font-semibold text-slate-200 cursor-pointer"
+                            >
+                              ← Left
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() =>
+                                engineRef.current?.nudgeSubPartPosition(
+                                  selectedFile.id,
+                                  selectedPart.partId,
+                                  0.08,
+                                  0,
+                                  0,
+                                )
+                              }
+                              className="py-1 rounded bg-[#142030] text-[10px] font-semibold text-slate-200 cursor-pointer"
+                            >
+                              Right →
+                            </button>
+                          </div>
+                        </div>
+                      )}
+
+                      <div className="max-h-40 overflow-y-auto space-y-1">
+                        {selectedFile.parts.map((part) => (
                           <div
                             key={part.partId}
                             onClick={() =>
                               part.visible &&
                               engineRef.current?.selectPart(selectedFile.id, part.partId)
                             }
-                            className={`flex items-center justify-between gap-2 px-2 py-1.5 rounded-lg border text-xs cursor-pointer ${
+                            className={`flex items-center justify-between gap-2 px-2 py-1 rounded-lg border text-[11px] cursor-pointer ${
                               !part.visible
-                                ? 'bg-[#0b1018] border-white/5 text-slate-500 opacity-65'
-                                : isSel
+                                ? 'bg-[#0b1018] border-white/5 text-slate-500 opacity-60'
+                                : part.partId === selectedPartId
                                   ? 'bg-rose-500/18 border-rose-400/60 text-white'
-                                  : 'bg-[#0c131e] border-white/8 text-slate-200 hover:border-white/20'
+                                  : 'bg-[#0c131e] border-white/8 text-slate-200'
                             }`}
                           >
-                            <div className="min-w-0">
-                              <div className={`truncate font-medium ${!part.visible ? 'line-through' : ''}`}>
-                                {part.name}
-                              </div>
-                              <div className="text-[10px] font-mono text-slate-400">
-                                {part.triangleCount.toLocaleString()} tris
-                              </div>
-                            </div>
-
+                            <span className={`truncate ${!part.visible ? 'line-through' : ''}`}>
+                              {part.name}
+                            </span>
                             {part.visible ? (
                               <button
                                 type="button"
@@ -899,7 +894,7 @@ export const MeshCutterStudio: React.FC<MeshCutterStudioProps> = ({
                                   e.stopPropagation();
                                   engineRef.current?.removeSubPart(selectedFile.id, part.partId);
                                 }}
-                                className="px-2 py-1 rounded bg-rose-500/20 hover:bg-rose-500 text-rose-300 hover:text-white text-[10px] font-bold shrink-0 cursor-pointer"
+                                className="px-1.5 py-0.5 rounded bg-rose-500/20 text-rose-300 text-[10px] font-bold shrink-0 cursor-pointer"
                               >
                                 Cut
                               </button>
@@ -910,400 +905,423 @@ export const MeshCutterStudio: React.FC<MeshCutterStudioProps> = ({
                                   e.stopPropagation();
                                   engineRef.current?.restoreSubPart(selectedFile.id, part.partId);
                                 }}
-                                className="px-2 py-1 rounded bg-emerald-500/20 hover:bg-emerald-500 text-emerald-300 hover:text-slate-950 text-[10px] font-bold shrink-0 cursor-pointer"
+                                className="px-1.5 py-0.5 rounded bg-emerald-500/20 text-emerald-300 text-[10px] font-bold shrink-0 cursor-pointer"
                               >
                                 Restore
                               </button>
                             )}
                           </div>
-                        );
-                      })}
+                        ))}
+                      </div>
+                    </div>
+                  )}
+
+                  {cutSubMode === 'compress' && (
+                    <div className="space-y-2 bg-[#101824] border border-white/10 rounded-xl p-2.5">
+                      <div className="flex items-center gap-1.5 text-[11px] font-semibold text-amber-300">
+                        <Minimize2 className="w-3.5 h-3.5" />
+                        <span>Compress &amp; Reduce Mesh Weight</span>
+                      </div>
+                      <p className="text-[10px] text-slate-400 leading-relaxed">
+                        Welds duplicate vertices &amp; optimizes triangles before downloading `.GLB` so your model loads faster on mobile.
+                      </p>
+                      <div className="grid grid-cols-3 gap-1.5">
+                        {(
+                          [
+                            ['light', 'Light (Safe)'],
+                            ['medium', 'Balanced'],
+                            ['heavy', 'Compact'],
+                          ] as [CompressionLevel, string][]
+                        ).map(([lvl, label]) => (
+                          <button
+                            key={lvl}
+                            type="button"
+                            onClick={() => handleCompress(lvl)}
+                            className="py-1.5 px-1 rounded-lg bg-[#162232] hover:bg-amber-500 hover:text-slate-950 border border-white/10 text-[10px] font-bold text-slate-200 cursor-pointer transition-colors"
+                          >
+                            {label}
+                          </button>
+                        ))}
+                      </div>
+                      {compressResult && (
+                        <div className="px-2 py-1 rounded bg-emerald-500/15 border border-emerald-400/35 text-[10px] font-mono text-emerald-200">
+                          {compressResult}
+                        </div>
+                      )}
+                    </div>
+                  )}
+                </div>
+              ) : (
+                /* Join & Position Tab */
+                <div className="space-y-2">
+                  <div className="grid grid-cols-4 gap-1">
+                    {(
+                      [
+                        { id: 'hand', label: 'Orbit', Icon: Hand },
+                        { id: 'move', label: 'Move', Icon: Move },
+                        { id: 'rotate', label: 'Rotate', Icon: RotateCw },
+                        { id: 'scale', label: 'Scale', Icon: Maximize2 },
+                      ] as { id: CutterTool; label: string; Icon: React.FC<{ className?: string }> }[]
+                    ).map(({ id, label, Icon }) => (
+                      <button
+                        key={id}
+                        type="button"
+                        onClick={() => {
+                          setTool(id);
+                          engineRef.current?.setGizmoTool(id);
+                        }}
+                        className={`py-1 rounded-lg border text-[10px] font-semibold flex flex-col items-center gap-0.5 cursor-pointer ${
+                          tool === id
+                            ? 'bg-cyan-500/20 border-cyan-400 text-cyan-200'
+                            : 'bg-[#101824] border-white/10 text-slate-300'
+                        }`}
+                      >
+                        <Icon className="w-3 h-3" />
+                        <span>{label}</span>
+                      </button>
+                    ))}
+                  </div>
+
+                  <div className="bg-[#101824] border border-white/10 rounded-xl p-2 space-y-1.5">
+                    <div className="flex items-center justify-between">
+                      <span className="text-[10px] font-semibold text-slate-300">
+                        Nudge #{selectedFile.fileNumber}
+                      </span>
+                      <div className="flex items-center gap-1">
+                        {[0.1, 0.5, 1].map((s) => (
+                          <button
+                            key={s}
+                            type="button"
+                            onClick={() => setNudgeStep(s)}
+                            className={`px-1.5 py-0.5 rounded text-[10px] font-mono cursor-pointer ${
+                              nudgeStep === s ? 'bg-cyan-500 text-slate-950 font-bold' : 'bg-[#162131] text-slate-300'
+                            }`}
+                          >
+                            {s}m
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+
+                    <div className="grid grid-cols-3 gap-1">
+                      <button
+                        type="button"
+                        onClick={() =>
+                          engineRef.current?.nudgeFilePosition(selectedFile.id, 0, nudgeStep, 0)
+                        }
+                        className="h-7 rounded bg-[#162232] text-[10px] font-semibold text-cyan-200 flex items-center justify-center gap-0.5 cursor-pointer"
+                      >
+                        <ArrowUp className="w-3 h-3" /> Up
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          engineRef.current?.nudgeFilePosition(selectedFile.id, 0, 0, -nudgeStep)
+                        }
+                        className="h-7 rounded bg-[#162232] text-[10px] font-semibold text-slate-200 cursor-pointer"
+                      >
+                        Back
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          engineRef.current?.nudgeFilePosition(selectedFile.id, 0, -nudgeStep, 0)
+                        }
+                        className="h-7 rounded bg-[#162232] text-[10px] font-semibold text-amber-200 flex items-center justify-center gap-0.5 cursor-pointer"
+                      >
+                        <ArrowDown className="w-3 h-3" /> Down
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          engineRef.current?.nudgeFilePosition(selectedFile.id, -nudgeStep, 0, 0)
+                        }
+                        className="h-7 rounded bg-[#162232] text-[10px] font-semibold text-slate-200 flex items-center justify-center gap-0.5 cursor-pointer"
+                      >
+                        <ArrowLeft className="w-3 h-3" /> Left
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          engineRef.current?.nudgeFilePosition(selectedFile.id, 0, 0, nudgeStep)
+                        }
+                        className="h-7 rounded bg-[#162232] text-[10px] font-semibold text-slate-200 cursor-pointer"
+                      >
+                        Front
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          engineRef.current?.nudgeFilePosition(selectedFile.id, nudgeStep, 0, 0)
+                        }
+                        className="h-7 rounded bg-[#162232] text-[10px] font-semibold text-slate-200 flex items-center justify-center gap-0.5 cursor-pointer"
+                      >
+                        Right <ArrowRight className="w-3 h-3" />
+                      </button>
+                    </div>
+
+                    <div className="grid grid-cols-2 gap-1">
+                      <button
+                        type="button"
+                        onClick={() => engineRef.current?.rotateFile90(selectedFile.id)}
+                        className="h-7 rounded bg-[#162232] text-[10px] font-semibold text-slate-200 flex items-center justify-center gap-1 cursor-pointer"
+                      >
+                        <RotateCw className="w-3 h-3 text-cyan-400" /> Turn 90°
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => engineRef.current?.snapFileToFloor(selectedFile.id)}
+                        className="h-7 rounded bg-[#162232] text-[10px] font-semibold text-slate-200 flex items-center justify-center gap-1 cursor-pointer"
+                      >
+                        <ArrowDownToLine className="w-3 h-3 text-emerald-400" /> Floor
+                      </button>
                     </div>
                   </div>
-                )}
-              </div>
-            ) : (
-              /* Move & Join Tab */
-              <div className="space-y-2.5">
-                {/* Gizmo Mode Buttons */}
-                <div className="grid grid-cols-4 gap-1">
-                  {(
-                    [
-                      { id: 'hand', label: 'Orbit', Icon: Hand },
-                      { id: 'move', label: 'Move', Icon: Move },
-                      { id: 'rotate', label: 'Rotate', Icon: RotateCw },
-                      { id: 'scale', label: 'Scale', Icon: Maximize2 },
-                    ] as { id: CutterTool; label: string; Icon: React.FC<{ className?: string }> }[]
-                  ).map(({ id, label, Icon }) => (
+
+                  {files.length > 1 && (
+                    <div className="bg-[#101824] border border-white/10 rounded-xl p-2 space-y-1.5">
+                      <span className="text-[10px] font-semibold text-slate-200 flex items-center gap-1">
+                        <Magnet className="w-3 h-3 text-cyan-400" /> Bring Near Another File
+                      </span>
+                      <div className="flex items-center gap-1.5">
+                        <select
+                          value={anchorTargetId}
+                          onChange={(e) => setAnchorTargetId(e.target.value)}
+                          className="flex-1 h-7 rounded bg-[#080e16] border border-white/12 px-1.5 text-[11px] text-slate-200"
+                        >
+                          {files
+                            .filter((f) => f.id !== selectedFile.id)
+                            .map((other) => (
+                              <option key={other.id} value={other.id}>
+                                #{other.fileNumber} {other.name}
+                              </option>
+                            ))}
+                        </select>
+                        <button
+                          type="button"
+                          disabled={!anchorTargetId}
+                          onClick={() =>
+                            anchorTargetId &&
+                            engineRef.current?.snapFileNextTo(selectedFile.id, anchorTargetId)
+                          }
+                          className="h-7 px-2.5 rounded bg-cyan-500 text-slate-950 text-[10px] font-bold cursor-pointer shrink-0"
+                        >
+                          Snap Near
+                        </button>
+                      </div>
+                    </div>
+                  )}
+                </div>
+              )}
+            </div>
+
+            {/* Compact Export Footer inside Cut & Join */}
+            <div className="p-2 border-t border-white/10 bg-[#0d1520] space-y-1.5 shrink-0">
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-0.5 bg-[#080d14] p-0.5 rounded border border-white/10">
+                  {(['glb', 'obj', 'stl'] as ExportModelFormat[]).map((fmt) => (
                     <button
-                      key={id}
+                      key={fmt}
                       type="button"
-                      onClick={() => {
-                        setTool(id);
-                        engineRef.current?.setGizmoTool(id);
-                      }}
-                      className={`py-1.5 rounded-lg border text-[11px] font-semibold flex flex-col items-center gap-0.5 cursor-pointer ${
-                        tool === id
-                          ? 'bg-cyan-500/20 border-cyan-400 text-cyan-200'
-                          : 'bg-[#101824] border-white/10 text-slate-300 hover:text-white'
+                      onClick={() => setExportFormat(fmt)}
+                      className={`px-2 py-0.5 rounded text-[10px] font-mono uppercase cursor-pointer ${
+                        exportFormat === fmt ? 'bg-cyan-500 text-slate-950 font-bold' : 'text-slate-400'
                       }`}
                     >
-                      <Icon className="w-3.5 h-3.5" />
-                      <span>{label}</span>
+                      .{fmt}
                     </button>
                   ))}
                 </div>
 
-                {/* Hand Directional Nudge Pad (Up / Down / Left / Right / Fwd / Back) */}
-                <div className="bg-[#101824] border border-white/10 rounded-xl p-2.5 space-y-2">
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="text-[11px] font-semibold text-slate-200">
-                      Drag or Nudge #{selectedFile.fileNumber}
-                    </span>
-                    <div className="flex items-center gap-1">
-                      {[0.1, 0.5, 1].map((step) => (
-                        <button
-                          key={step}
-                          type="button"
-                          onClick={() => setNudgeStep(step)}
-                          className={`px-1.5 py-0.5 rounded text-[10px] font-mono cursor-pointer ${
-                            nudgeStep === step
-                              ? 'bg-cyan-500 text-slate-950 font-bold'
-                              : 'bg-[#162131] text-slate-300'
-                          }`}
-                        >
-                          {step}m
-                        </button>
-                      ))}
-                    </div>
-                  </div>
-
-                  <div className="grid grid-cols-3 gap-1.5">
-                    <button
-                      type="button"
-                      onClick={() =>
-                        engineRef.current?.nudgeFilePosition(selectedFile.id, 0, nudgeStep, 0)
-                      }
-                      className="h-8 rounded-lg bg-[#162232] hover:bg-[#1f3047] border border-white/10 text-xs font-semibold text-cyan-200 flex items-center justify-center gap-1 cursor-pointer"
-                    >
-                      <ArrowUp className="w-3.5 h-3.5" />
-                      <span>Up</span>
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() =>
-                        engineRef.current?.nudgeFilePosition(selectedFile.id, 0, 0, -nudgeStep)
-                      }
-                      className="h-8 rounded-lg bg-[#162232] hover:bg-[#1f3047] border border-white/10 text-xs font-semibold text-slate-200 flex items-center justify-center gap-1 cursor-pointer"
-                    >
-                      <span>Back</span>
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() =>
-                        engineRef.current?.nudgeFilePosition(selectedFile.id, 0, -nudgeStep, 0)
-                      }
-                      className="h-8 rounded-lg bg-[#162232] hover:bg-[#1f3047] border border-white/10 text-xs font-semibold text-amber-200 flex items-center justify-center gap-1 cursor-pointer"
-                    >
-                      <ArrowDown className="w-3.5 h-3.5" />
-                      <span>Down</span>
-                    </button>
-
-                    <button
-                      type="button"
-                      onClick={() =>
-                        engineRef.current?.nudgeFilePosition(selectedFile.id, -nudgeStep, 0, 0)
-                      }
-                      className="h-8 rounded-lg bg-[#162232] hover:bg-[#1f3047] border border-white/10 text-xs font-semibold text-slate-200 flex items-center justify-center gap-1 cursor-pointer"
-                    >
-                      <ArrowLeft className="w-3.5 h-3.5" />
-                      <span>Left</span>
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() =>
-                        engineRef.current?.nudgeFilePosition(selectedFile.id, 0, 0, nudgeStep)
-                      }
-                      className="h-8 rounded-lg bg-[#162232] hover:bg-[#1f3047] border border-white/10 text-xs font-semibold text-slate-200 flex items-center justify-center gap-1 cursor-pointer"
-                    >
-                      <span>Front</span>
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() =>
-                        engineRef.current?.nudgeFilePosition(selectedFile.id, nudgeStep, 0, 0)
-                      }
-                      className="h-8 rounded-lg bg-[#162232] hover:bg-[#1f3047] border border-white/10 text-xs font-semibold text-slate-200 flex items-center justify-center gap-1 cursor-pointer"
-                    >
-                      <span>Right</span>
-                      <ArrowRight className="w-3.5 h-3.5" />
-                    </button>
-                  </div>
-
-                  <div className="grid grid-cols-2 gap-1.5 pt-1">
-                    <button
-                      type="button"
-                      onClick={() => engineRef.current?.rotateFile90(selectedFile.id)}
-                      className="h-8 rounded-lg bg-[#162232] hover:bg-[#1f3047] border border-white/10 text-xs font-semibold text-slate-200 flex items-center justify-center gap-1 cursor-pointer"
-                    >
-                      <RotateCw className="w-3.5 h-3.5 text-cyan-400" />
-                      <span>Turn 90°</span>
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => engineRef.current?.snapFileToFloor(selectedFile.id)}
-                      className="h-8 rounded-lg bg-[#162232] hover:bg-[#1f3047] border border-white/10 text-xs font-semibold text-slate-200 flex items-center justify-center gap-1 cursor-pointer"
-                    >
-                      <ArrowDownToLine className="w-3.5 h-3.5 text-emerald-400" />
-                      <span>Rest on Floor</span>
-                    </button>
-                  </div>
-                </div>
-
-                {/* Quick Snap Near Another File */}
-                {files.length > 1 && (
-                  <div className="bg-[#101824] border border-white/10 rounded-xl p-2.5 space-y-2">
-                    <span className="text-[11px] font-semibold text-slate-200 flex items-center gap-1.5">
-                      <Magnet className="w-3.5 h-3.5 text-cyan-400" />
-                      <span>Bring Near Another File</span>
-                    </span>
-                    <div className="flex items-center gap-1.5">
-                      <select
-                        value={anchorTargetId}
-                        onChange={(e) => setAnchorTargetId(e.target.value)}
-                        className="flex-1 h-8 rounded-lg bg-[#080e16] border border-white/12 px-2 text-xs text-slate-200"
-                      >
-                        {files
-                          .filter((f) => f.id !== selectedFile.id)
-                          .map((other) => (
-                            <option key={other.id} value={other.id}>
-                              #{other.fileNumber} {other.name}
-                            </option>
-                          ))}
-                      </select>
-                      <button
-                        type="button"
-                        disabled={!anchorTargetId}
-                        onClick={() =>
-                          anchorTargetId &&
-                          engineRef.current?.snapFileNextTo(selectedFile.id, anchorTargetId)
-                        }
-                        className="h-8 px-3 rounded-lg bg-cyan-500 hover:bg-cyan-400 disabled:opacity-40 text-slate-950 text-xs font-bold cursor-pointer shrink-0"
-                      >
-                        Snap Near
-                      </button>
-                    </div>
-                  </div>
-                )}
+                <button
+                  type="button"
+                  disabled={isBusy || visibleCount === 0}
+                  onClick={() => void handleExportDownload(false)}
+                  className="flex-1 h-7 px-2.5 rounded-lg bg-amber-500 hover:bg-amber-400 disabled:opacity-40 text-slate-950 text-[11px] font-bold flex items-center justify-center gap-1 cursor-pointer"
+                >
+                  <Download className="w-3.5 h-3.5" />
+                  <span>
+                    {visibleCount > 1
+                      ? `Join ${visibleCount} & Download`
+                      : `Download .${exportFormat.toUpperCase()}`}
+                  </span>
+                </button>
               </div>
-            )}
-          </div>
 
-          {/* Sticky Bottom Export & Send to Builder Footer */}
-          <div className="p-2.5 border-t border-white/10 bg-[#0d1520] space-y-2 shrink-0">
-            <div className="flex items-center justify-between gap-2">
-              <span className="text-[11px] font-semibold text-slate-300">Export Format</span>
-              <div className="flex items-center gap-1 bg-[#080d14] p-0.5 rounded-lg border border-white/10">
-                {(['glb', 'obj', 'stl'] as ExportModelFormat[]).map((fmt) => (
-                  <button
-                    key={fmt}
-                    type="button"
-                    onClick={() => setExportFormat(fmt)}
-                    className={`px-2 py-0.5 rounded text-[11px] font-mono uppercase cursor-pointer ${
-                      exportFormat === fmt
-                        ? 'bg-cyan-500 text-slate-950 font-bold'
-                        : 'text-slate-400 hover:text-white'
-                    }`}
-                  >
-                    .{fmt}
-                  </button>
-                ))}
-              </div>
-            </div>
-
-            <div className="flex items-center gap-1.5">
-              <button
-                type="button"
-                disabled={isBusy || visibleCount === 0}
-                onClick={() => void handleExportDownload(false)}
-                className="flex-1 h-9 px-3 rounded-xl bg-amber-500 hover:bg-amber-400 disabled:opacity-40 text-slate-950 text-xs font-bold flex items-center justify-center gap-1.5 cursor-pointer"
-              >
-                <Download className="w-4 h-4" />
-                <span>
-                  {visibleCount > 1
-                    ? `Join ${visibleCount} & Download .${exportFormat.toUpperCase()}`
-                    : `Download .${exportFormat.toUpperCase()}`}
-                </span>
-              </button>
-
-              {visibleCount > 1 && selectedFile && (
+              {visibleCount > 0 && (
                 <button
                   type="button"
                   disabled={isBusy}
-                  onClick={() => void handleExportDownload(true)}
-                  className="h-9 px-2.5 rounded-xl bg-[#162232] hover:bg-[#1e2e44] border border-white/12 text-[11px] font-semibold text-slate-200 cursor-pointer shrink-0"
-                  title="Download only the currently selected cut file"
+                  onClick={() => void handleSendCombinedToBuilder()}
+                  className="w-full h-7 rounded-lg bg-[#142233] hover:bg-[#1b2e45] border border-cyan-400/35 text-[11px] font-semibold text-cyan-200 flex items-center justify-center gap-1 cursor-pointer"
                 >
-                  Only #{selectedFile.fileNumber}
+                  <Send className="w-3 h-3 text-cyan-400" />
+                  <span>Send to Builder Game</span>
                 </button>
               )}
             </div>
+          </aside>
+        )}
 
-            {visibleCount > 0 && (
+        {/* Persistent 3D Workbench Viewport (Mounted once; smoothly shown/hidden without losing WebGL context) */}
+        <div
+          onDrop={handleDrop}
+          onDragOver={(e) => {
+            e.preventDefault();
+            e.stopPropagation();
+            if (!isDraggingOver) setIsDraggingOver(true);
+          }}
+          onDragLeave={(e) => {
+            e.preventDefault();
+            e.stopPropagation();
+            if (e.currentTarget === e.target) setIsDraggingOver(false);
+          }}
+          className={
+            showViewport
+              ? 'flex-1 min-w-0 min-h-0 relative bg-[#090d12] overflow-hidden'
+              : 'hidden'
+          }
+        >
+          <div ref={canvasMountRef} className="absolute inset-0 w-full h-full" />
+
+          {/* Clean Compact Empty Banner near Top (Never collides with Bottom-Right Axis Gizmo!) */}
+          {files.length === 0 && (
+            <div className="absolute top-3 left-1/2 -translate-x-1/2 z-10 pointer-events-auto max-w-[280px] w-[88%] rounded-xl bg-[#0d1520]/90 border border-cyan-500/30 px-3 py-2.5 text-center space-y-2 shadow-xl">
+              <p className="text-[11px] text-slate-200 leading-snug">
+                No model loaded yet. Create with AI Chat, download from 3D Vault, or upload a 3D file.
+              </p>
+              <div className="flex items-center justify-center gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => setActiveTab('chat')}
+                  className="px-2.5 py-1 rounded-lg bg-amber-500 text-slate-950 text-[10px] font-bold cursor-pointer"
+                >
+                  AI Chat
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setActiveTab('vault')}
+                  className="px-2.5 py-1 rounded-lg bg-[#162232] border border-cyan-400/35 text-cyan-200 text-[10px] font-bold cursor-pointer"
+                >
+                  3D Vault
+                </button>
+                <label
+                  htmlFor={CUTTER_UPLOAD_INPUT_ID}
+                  className="px-2.5 py-1 rounded-lg bg-cyan-500 text-slate-950 text-[10px] font-bold cursor-pointer"
+                >
+                  Upload
+                </label>
+              </div>
+            </div>
+          )}
+
+          {/* Top-Left Compact Part Switcher on Full Preview */}
+          {activeTab === 'preview' && files.length > 0 && (
+            <div className="absolute top-2.5 left-2.5 z-10 flex items-center gap-1 max-w-[65%] overflow-x-auto">
+              {files.map((f) => (
+                <button
+                  key={f.id}
+                  type="button"
+                  onClick={() => engineRef.current?.selectFile(f.id)}
+                  className={`shrink-0 h-7 px-2 rounded-lg border text-[10px] font-bold cursor-pointer ${
+                    f.id === selectedFileId
+                      ? 'bg-cyan-500 text-slate-950 border-cyan-400'
+                      : 'bg-[#0e1622]/90 border-white/15 text-slate-200'
+                  }`}
+                >
+                  #{f.fileNumber} {f.name}
+                </button>
+              ))}
+            </div>
+          )}
+
+          {/* Tap Part Active Banner */}
+          {activeTab === 'cut' && cutSubMode === 'parts' && selectedFile && (
+            <div className="absolute top-2.5 left-2.5 z-10 flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-[#0e1824]/92 border border-rose-400/40 text-[11px] shadow-lg">
+              <MousePointerClick className="w-3 h-3 text-rose-400 shrink-0" />
+              <span className="text-slate-200 truncate max-w-[160px]">
+                {selectedPart && selectedPart.visible
+                  ? selectedPart.name
+                  : 'Tap part in 3D to cut or paint'}
+              </span>
+            </div>
+          )}
+
+          {/* Bottom-Left Compact Rig & Style Bar */}
+          {selectedFile && (
+            <div className="absolute bottom-2.5 left-2.5 z-10 flex items-center gap-1 flex-wrap max-w-[calc(100%-160px)]">
               <button
                 type="button"
-                disabled={isBusy}
-                onClick={() => void handleSendCombinedToBuilder()}
-                className="w-full h-8 rounded-lg bg-[#142233] hover:bg-[#1b2e45] border border-cyan-400/35 text-xs font-semibold text-cyan-200 flex items-center justify-center gap-1.5 cursor-pointer"
+                onClick={() =>
+                  engineRef.current?.setAnimeStyle(selectedFile.id, !selectedFile.animeStyle)
+                }
+                className={`h-7 px-2 rounded-lg border text-[10px] font-bold flex items-center gap-1 shadow-lg cursor-pointer ${
+                  selectedFile.animeStyle
+                    ? 'bg-fuchsia-500/25 border-fuchsia-400/60 text-fuchsia-200'
+                    : 'bg-[#0e1622]/92 border-white/15 text-slate-200'
+                }`}
               >
-                <Send className="w-3.5 h-3.5 text-cyan-400" />
-                <span>Send Combined Model to Builder Scene</span>
+                <Flame className="w-3 h-3" />
+                <span>{selectedFile.animeStyle ? 'Anime' : 'Realistic'}</span>
               </button>
-            )}
-          </div>
-        </aside>
 
-        {/* Right 3D Workbench Viewport */}
-        <div className="flex-1 min-w-0 min-h-0 p-1.5 sm:p-2 flex flex-col bg-[#080d14]">
-          <div
-            onDrop={handleDrop}
-            onDragOver={(e) => {
-              e.preventDefault();
-              e.stopPropagation();
-              if (!isDraggingOver) setIsDraggingOver(true);
-            }}
-            onDragLeave={(e) => {
-              e.preventDefault();
-              e.stopPropagation();
-              if (e.currentTarget === e.target) setIsDraggingOver(false);
-            }}
-            className="relative flex-1 min-w-0 min-h-0 rounded-2xl border border-cyan-500/20 bg-[#090d12] overflow-hidden"
-          >
-            <div ref={canvasMountRef} className="absolute inset-0 w-full h-full" />
-
-            {/* Empty State Onboarding */}
-            {files.length === 0 && (
-              <div className="absolute inset-0 flex items-center justify-center pointer-events-none p-4">
-                <div className="pointer-events-auto max-w-sm rounded-2xl bg-[#0d1520]/92 border border-cyan-500/30 p-5 text-center space-y-3 shadow-2xl">
-                  <div className="w-11 h-11 rounded-xl bg-cyan-500/15 border border-cyan-400/35 flex items-center justify-center mx-auto">
-                    <Sparkles className="w-5 h-5 text-amber-300" />
-                  </div>
-                  <div className="space-y-1">
-                    <h2
-                      className="text-sm font-bold text-white"
-                      style={{ fontFamily: 'var(--font-display)' }}
-                    >
-                      Photo-to-3D AI, Free Vault &amp; Cutter
-                    </h2>
-                    <p className="text-xs text-slate-300 leading-relaxed">
-                      Upload a photo in AI Forge to generate animated anime cars/houses with opening doors &amp; engine fans, load 3,900+ free GitHub models, or upload up to 20 3D files to cut &amp; join.
-                    </p>
-                  </div>
-                  <div className="flex items-center justify-center gap-2 flex-wrap">
-                    <button
-                      type="button"
-                      onClick={() => setPanelMode('forge')}
-                      className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-amber-500 hover:bg-amber-400 text-slate-950 text-xs font-bold cursor-pointer"
-                    >
-                      <Sparkles className="w-4 h-4" />
-                      <span>Open AI Forge</span>
-                    </button>
-                    <label
-                      htmlFor={CUTTER_UPLOAD_INPUT_ID}
-                      className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-cyan-500 hover:bg-cyan-400 text-slate-950 text-xs font-bold cursor-pointer"
-                    >
-                      <Upload className="w-4 h-4" />
-                      <span>Upload 3D</span>
-                    </label>
-                  </div>
-                </div>
-              </div>
-            )}
-
-            {/* Tap Part Mode Active Banner */}
-            {panelMode === 'cut' && cutMethod === 'parts' && selectedFile && (
-              <div className="absolute top-3 left-3 z-10 flex items-center gap-2 px-3 py-1.5 rounded-xl bg-[#0e1824]/92 border border-rose-400/40 text-xs shadow-lg">
-                <MousePointerClick className="w-3.5 h-3.5 text-rose-400 shrink-0" />
-                <span className="text-slate-200">
-                  {selectedPart && selectedPart.visible
-                    ? `Selected: ${selectedPart.name}`
-                    : 'Tap any piece on model to cut'}
-                </span>
-                {selectedPart && selectedPart.visible && (
+              {selectedFile.hasRigControls && (
+                <>
                   <button
                     type="button"
                     onClick={() =>
-                      engineRef.current?.removeSubPart(selectedFile.id, selectedPart.partId)
+                      engineRef.current?.setRigAnimationState(selectedFile.id, {
+                        spinActive: !selectedFile.spinActive,
+                      })
                     }
-                    className="px-2 py-0.5 rounded bg-rose-500 hover:bg-rose-400 text-white font-bold cursor-pointer"
+                    className={`h-7 px-2 rounded-lg border text-[10px] font-bold flex items-center gap-1 shadow-lg cursor-pointer ${
+                      selectedFile.spinActive
+                        ? 'bg-emerald-500/25 border-emerald-400/60 text-emerald-200'
+                        : 'bg-[#0e1622]/92 border-white/15 text-slate-200'
+                    }`}
                   >
-                    Remove
+                    {selectedFile.spinActive ? (
+                      <Pause className="w-3 h-3" />
+                    ) : (
+                      <Play className="w-3 h-3" />
+                    )}
+                    <span>
+                      {selectedFile.rigKind === 'human'
+                        ? 'Walk'
+                        : selectedFile.rigKind === 'house'
+                          ? 'Fan'
+                          : selectedFile.rigKind === 'custom'
+                            ? 'Animate'
+                            : 'Spin'}
+                    </span>
                   </button>
-                )}
-              </div>
-            )}
 
-            {/* Bottom-Left Live Rig & Anime Look Controls */}
-            {selectedFile && (
-              <div className="absolute bottom-3 left-3 z-10 flex items-center gap-1.5 flex-wrap max-w-[calc(100%-175px)]">
-                <button
-                  type="button"
-                  onClick={() =>
-                    engineRef.current?.setAnimeStyle(selectedFile.id, !selectedFile.animeStyle)
-                  }
-                  className={`h-8 px-2.5 rounded-lg border text-[11px] font-bold flex items-center gap-1 shadow-lg cursor-pointer transition-colors ${
-                    selectedFile.animeStyle
-                      ? 'bg-fuchsia-500/25 border-fuchsia-400/60 text-fuchsia-200'
-                      : 'bg-[#0e1622]/92 hover:bg-[#172334] border-white/15 text-slate-200'
-                  }`}
-                  title="Toggle real Anime Cel-Shading & ink outlines"
-                >
-                  <Flame className="w-3.5 h-3.5" />
-                  <span>Anime</span>
-                </button>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      engineRef.current?.setRigAnimationState(selectedFile.id, {
+                        doorsOpen: !selectedFile.doorsOpen,
+                      })
+                    }
+                    className={`h-7 px-2 rounded-lg border text-[10px] font-bold flex items-center gap-1 shadow-lg cursor-pointer ${
+                      selectedFile.doorsOpen
+                        ? 'bg-amber-500 text-slate-950 border-amber-400'
+                        : 'bg-[#0e1622]/92 border-white/15 text-slate-200'
+                    }`}
+                  >
+                    <DoorOpen className="w-3 h-3" />
+                    <span>
+                      {selectedFile.rigKind === 'human'
+                        ? 'Arms'
+                        : selectedFile.rigKind === 'house'
+                          ? 'Door'
+                          : 'Doors'}
+                    </span>
+                  </button>
 
-                {selectedFile.hasRigControls && (
-                  <>
-                    <button
-                      type="button"
-                      onClick={() =>
-                        engineRef.current?.setRigAnimationState(selectedFile.id, {
-                          spinActive: !selectedFile.spinActive,
-                        })
-                      }
-                      className={`h-8 px-2.5 rounded-lg border text-[11px] font-bold flex items-center gap-1 shadow-lg cursor-pointer transition-colors ${
-                        selectedFile.spinActive
-                          ? 'bg-emerald-500/25 border-emerald-400/60 text-emerald-200'
-                          : 'bg-[#0e1622]/92 hover:bg-[#172334] border-white/15 text-slate-200'
-                      }`}
-                      title="Spin wheels, cooling fans, or GLB animations"
-                    >
-                      {selectedFile.spinActive ? (
-                        <Pause className="w-3.5 h-3.5" />
-                      ) : (
-                        <Play className="w-3.5 h-3.5" />
-                      )}
-                      <span>Spin</span>
-                    </button>
-
-                    <button
-                      type="button"
-                      onClick={() =>
-                        engineRef.current?.setRigAnimationState(selectedFile.id, {
-                          doorsOpen: !selectedFile.doorsOpen,
-                        })
-                      }
-                      className={`h-8 px-2.5 rounded-lg border text-[11px] font-bold flex items-center gap-1 shadow-lg cursor-pointer transition-colors ${
-                        selectedFile.doorsOpen
-                          ? 'bg-amber-500 text-slate-950 border-amber-400'
-                          : 'bg-[#0e1622]/92 hover:bg-[#172334] border-white/15 text-slate-200'
-                      }`}
-                      title="Open / Close Doors"
-                    >
-                      <DoorOpen className="w-3.5 h-3.5" />
-                      <span>Doors</span>
-                    </button>
-
+                  {(selectedFile.rigKind === 'vehicle' ||
+                    selectedFile.rigKind === 'house' ||
+                    selectedFile.rigKind === 'human') && (
                     <button
                       type="button"
                       onClick={() =>
@@ -1311,17 +1329,24 @@ export const MeshCutterStudio: React.FC<MeshCutterStudioProps> = ({
                           bonnetOpen: !selectedFile.bonnetOpen,
                         })
                       }
-                      className={`h-8 px-2.5 rounded-lg border text-[11px] font-bold flex items-center gap-1 shadow-lg cursor-pointer transition-colors ${
+                      className={`h-7 px-2 rounded-lg border text-[10px] font-bold flex items-center gap-1 shadow-lg cursor-pointer ${
                         selectedFile.bonnetOpen
                           ? 'bg-amber-500 text-slate-950 border-amber-400'
-                          : 'bg-[#0e1622]/92 hover:bg-[#172334] border-white/15 text-slate-200'
+                          : 'bg-[#0e1622]/92 border-white/15 text-slate-200'
                       }`}
-                      title="Open / Close Bonnet (shows engine bay & cooling fans)"
                     >
-                      <Wrench className="w-3.5 h-3.5" />
-                      <span>Bonnet</span>
+                      <Wrench className="w-3 h-3" />
+                      <span>
+                        {selectedFile.rigKind === 'human'
+                          ? 'Head'
+                          : selectedFile.rigKind === 'house'
+                            ? 'Roof'
+                            : 'Bonnet'}
+                      </span>
                     </button>
+                  )}
 
+                  {(selectedFile.rigKind === 'vehicle' || selectedFile.rigKind === 'house') && (
                     <button
                       type="button"
                       onClick={() =>
@@ -1329,76 +1354,119 @@ export const MeshCutterStudio: React.FC<MeshCutterStudioProps> = ({
                           bootOpen: !selectedFile.bootOpen,
                         })
                       }
-                      className={`h-8 px-2.5 rounded-lg border text-[11px] font-bold flex items-center gap-1 shadow-lg cursor-pointer transition-colors ${
+                      className={`h-7 px-2 rounded-lg border text-[10px] font-bold flex items-center gap-1 shadow-lg cursor-pointer ${
                         selectedFile.bootOpen
                           ? 'bg-amber-500 text-slate-950 border-amber-400'
-                          : 'bg-[#0e1622]/92 hover:bg-[#172334] border-white/15 text-slate-200'
+                          : 'bg-[#0e1622]/92 border-white/15 text-slate-200'
                       }`}
-                      title="Open / Close Boot / Trunk"
                     >
-                      <CarFront className="w-3.5 h-3.5" />
-                      <span>Boot</span>
+                      <CarFront className="w-3 h-3" />
+                      <span>{selectedFile.rigKind === 'house' ? 'Garage' : 'Boot'}</span>
                     </button>
-                  </>
-                )}
-              </div>
-            )}
-
-            {/* Bottom-Right Zoom & Axis Orientation Gizmo */}
-            <div className="absolute bottom-3 right-3 z-10 flex items-end gap-2 pointer-events-none">
-              <span className="px-2 py-1 rounded-lg bg-[#0e1622]/90 border border-white/10 text-[11px] font-mono text-slate-300">
-                {zoomPct}%
-              </span>
-              <div className="flex flex-col gap-1 pointer-events-auto">
-                <button
-                  type="button"
-                  onClick={() => engineRef.current?.zoomBy(0.65)}
-                  className="w-8 h-8 rounded-lg bg-[#0e1622]/92 hover:bg-[#172334] border border-white/12 text-slate-200 flex items-center justify-center shadow-lg cursor-pointer"
-                  title="Zoom In"
-                >
-                  <ZoomIn className="w-4 h-4" />
-                </button>
-                <button
-                  type="button"
-                  onClick={() => engineRef.current?.zoomBy(1.45)}
-                  className="w-8 h-8 rounded-lg bg-[#0e1622]/92 hover:bg-[#172334] border border-white/12 text-slate-200 flex items-center justify-center shadow-lg cursor-pointer"
-                  title="Zoom Out"
-                >
-                  <ZoomOut className="w-4 h-4" />
-                </button>
-              </div>
-              <AxisGizmoWidget
-                cameraQuat={cameraQuat}
-                onSelectAxis={(axis) => engineRef.current?.setCameraAxisView(axis)}
-                onFocusOrReset={() => {
-                  if (selectedFileId) {
-                    engineRef.current?.focusFile(selectedFileId);
-                  } else {
-                    engineRef.current?.setCameraAxisView('iso');
-                  }
-                }}
-              />
+                  )}
+                </>
+              )}
             </div>
+          )}
 
-            {notice && (
-              <div className="absolute top-3 right-3 z-20 max-w-[80%] px-3 py-1.5 rounded-xl bg-[#0e1724]/95 border border-cyan-400/40 text-xs text-cyan-200 shadow-xl">
-                {notice}
-              </div>
-            )}
-
-            {isDraggingOver && (
-              <div className="absolute inset-0 z-30 bg-[#080d14]/82 border-2 border-dashed border-cyan-400 flex items-center justify-center pointer-events-none">
-                <div className="px-5 py-3 rounded-xl bg-[#0e1824] border border-cyan-400/35 text-center">
-                  <p className="text-sm font-bold text-white">Drop files into 3D Cutter Workbench</p>
-                  <p className="text-[11px] text-cyan-300 mt-0.5">
-                    Up to {MAX_CUTTER_FILES} files · GLB · GLTF · OBJ · FBX · STL
-                  </p>
-                </div>
-              </div>
-            )}
+          {/* Bottom-Right Compact Zoom & Axis Orientation Gizmo */}
+          <div className="absolute bottom-2.5 right-2.5 z-10 flex items-end gap-1.5 pointer-events-none">
+            <span className="px-1.5 py-0.5 rounded bg-[#0e1622]/90 border border-white/10 text-[10px] font-mono text-slate-300">
+              {zoomPct}%
+            </span>
+            <div className="flex flex-col gap-1 pointer-events-auto">
+              <button
+                type="button"
+                onClick={() => engineRef.current?.zoomBy(0.65)}
+                className="w-7 h-7 rounded-lg bg-[#0e1622]/92 hover:bg-[#172334] border border-white/12 text-slate-200 flex items-center justify-center shadow cursor-pointer"
+              >
+                <ZoomIn className="w-3.5 h-3.5" />
+              </button>
+              <button
+                type="button"
+                onClick={() => engineRef.current?.zoomBy(1.45)}
+                className="w-7 h-7 rounded-lg bg-[#0e1622]/92 hover:bg-[#172334] border border-white/12 text-slate-200 flex items-center justify-center shadow cursor-pointer"
+              >
+                <ZoomOut className="w-3.5 h-3.5" />
+              </button>
+            </div>
+            <AxisGizmoWidget
+              cameraQuat={cameraQuat}
+              onSelectAxis={(axis) => engineRef.current?.setCameraAxisView(axis)}
+              onFocusOrReset={() => {
+                if (selectedFileId) {
+                  engineRef.current?.focusFile(selectedFileId);
+                } else {
+                  engineRef.current?.setCameraAxisView('iso');
+                }
+              }}
+            />
           </div>
+
+          {isDraggingOver && (
+            <div className="absolute inset-0 z-30 bg-[#080d14]/82 border-2 border-dashed border-cyan-400 flex items-center justify-center pointer-events-none">
+              <div className="px-4 py-2.5 rounded-xl bg-[#0e1824] border border-cyan-400/35 text-center">
+                <p className="text-xs font-bold text-white">Drop 3D files into Studio</p>
+              </div>
+            </div>
+          )}
         </div>
+
+        {/* Global Non-Blocking Toast Notice */}
+        {notice && (
+          <div className="absolute top-2.5 right-2.5 z-40 max-w-[85%] px-3 py-1.5 rounded-lg bg-[#0e1724]/95 border border-cyan-400/45 text-[11px] text-cyan-200 shadow-xl pointer-events-none">
+            {notice}
+          </div>
+        )}
       </div>
+
+      {/* 5-Button Bottom Navigation Dock (Safe-Area Bottom Aware!) */}
+      <nav
+        style={{
+          paddingBottom: 'var(--sab)',
+          paddingLeft: 'var(--sal)',
+          paddingRight: 'var(--sar)',
+        }}
+        className="shrink-0 bg-[#0b131e] border-t border-white/12 z-20"
+      >
+        <div className="h-12 grid grid-cols-5 items-center max-w-4xl mx-auto">
+          {(
+            [
+              { id: 'preview', label: 'Preview', Icon: Eye },
+              { id: 'chat', label: 'AI Chat', Icon: Sparkles },
+              { id: 'vault', label: '3D Vault', Icon: Search },
+              { id: 'cut', label: 'Cut', Icon: Scissors },
+              { id: 'join', label: 'Join', Icon: Layers },
+            ] as { id: StudioDockTab; label: string; Icon: React.FC<{ className?: string }> }[]
+          ).map(({ id, label, Icon }) => {
+            const active = activeTab === id;
+            return (
+              <button
+                key={id}
+                type="button"
+                onClick={() => setActiveTab(id)}
+                className={`h-full flex flex-col items-center justify-center gap-0.5 cursor-pointer transition-colors relative ${
+                  active
+                    ? id === 'chat'
+                      ? 'text-amber-400'
+                      : 'text-cyan-400'
+                    : 'text-slate-400 hover:text-slate-200'
+                }`}
+              >
+                {active && (
+                  <span
+                    className={`absolute top-0 w-7 h-0.5 rounded-full ${
+                      id === 'chat' ? 'bg-amber-400' : 'bg-cyan-400'
+                    }`}
+                  />
+                )}
+                <Icon className="w-4 h-4" />
+                <span className="text-[10px] font-semibold leading-none">{label}</span>
+              </button>
+            );
+          })}
+        </div>
+      </nav>
     </div>
   );
 };

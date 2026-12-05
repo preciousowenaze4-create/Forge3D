@@ -2,6 +2,7 @@ import * as THREE from 'three';
 import { GLTFExporter } from 'three/addons/exporters/GLTFExporter.js';
 import { OBJExporter } from 'three/addons/exporters/OBJExporter.js';
 import { STLExporter } from 'three/addons/exporters/STLExporter.js';
+import { mergeVertices } from 'three/addons/utils/BufferGeometryUtils.js';
 
 export interface CropBounds {
   minX: number; // 0..1
@@ -275,6 +276,66 @@ export async function exportSceneGroupToBlob(
     return new Blob([arrayBuffer], { type: 'model/gltf-binary' });
   }
   return new Blob([JSON.stringify(arrayBuffer)], { type: 'model/gltf+json' });
+}
+
+export type CompressionLevel = 'light' | 'medium' | 'heavy';
+
+/**
+ * Compresses/optimizes a BufferGeometry by welding nearby vertices on a quantized spatial grid
+ * and discarding degenerate triangles, reducing file weight while preserving shape & UVs.
+ */
+export function compressBufferGeometry(
+  sourceGeo: THREE.BufferGeometry,
+  level: CompressionLevel,
+): THREE.BufferGeometry {
+  const cloned = sourceGeo.clone();
+  cloned.computeBoundingBox();
+  const box = cloned.boundingBox;
+  if (!box) return cloned;
+
+  const size = new THREE.Vector3();
+  box.getSize(size);
+  const maxDim = Math.max(size.x, size.y, size.z, 0.001);
+
+  const ratio = level === 'heavy' ? 0.014 : level === 'medium' ? 0.005 : 0.0012;
+  const tol = Math.max(1e-5, maxDim * ratio);
+
+  // Strip unused extra attributes like tangent/color if heavy compression requested
+  if (level === 'heavy') {
+    cloned.deleteAttribute('tangent');
+  }
+
+  let welded: THREE.BufferGeometry;
+  try {
+    welded = mergeVertices(cloned, tol);
+  } catch {
+    welded = cloned;
+  }
+
+  const posAttr = welded.getAttribute('position');
+  const idxAttr = welded.getIndex();
+  if (idxAttr && posAttr) {
+    const cleanIdx: number[] = [];
+    for (let i = 0; i + 2 < idxAttr.count; i += 3) {
+      const a = idxAttr.getX(i);
+      const b = idxAttr.getX(i + 1);
+      const c = idxAttr.getX(i + 2);
+      if (a !== b && b !== c && a !== c) {
+        cleanIdx.push(a, b, c);
+      }
+    }
+    if (cleanIdx.length >= 3) {
+      welded.setIndex(cleanIdx);
+    }
+  }
+
+  if (!welded.getAttribute('normal')) {
+    welded.computeVertexNormals();
+  }
+  welded.computeBoundingBox();
+  welded.computeBoundingSphere();
+  if (welded !== cloned) cloned.dispose();
+  return welded;
 }
 
 export function triggerBlobDownload(blob: Blob, filename: string): void {

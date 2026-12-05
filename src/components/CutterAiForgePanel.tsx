@@ -1,17 +1,18 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
-  Car,
   CheckCircle2,
+  Download,
+  Eye,
   Flame,
-  Globe,
   ImagePlus,
   Loader2,
-  Search,
+  PlusCircle,
+  Scissors,
   Sparkles,
   Wand2,
   X,
 } from 'lucide-react';
-import { ForgeBlueprint, GitHubCatalogItem } from '../types/forge';
+import { ForgeBlueprint } from '../types/forge';
 
 const FORGE_IMAGE_INPUT_ID = 'cutter-ai-forge-image-input';
 
@@ -20,27 +21,25 @@ interface ForgeHistoryEntry {
   role: 'user' | 'assistant';
   text: string;
   title?: string;
+  previewImage?: string;
+  builtModel?: boolean;
 }
 
 interface CutterAiForgePanelProps {
-  onForgedBlueprint: (bp: ForgeBlueprint, animeStyle: boolean) => void;
+  onForgedBlueprint: (
+    bp: ForgeBlueprint,
+    animeStyle: boolean,
+    replaceCurrent: boolean,
+  ) => void;
   onLoadedRemoteGlb: (
     fileName: string,
     buffer: ArrayBuffer,
     animeStyle: boolean,
   ) => Promise<void>;
+  onSwitchTab: (tab: 'preview' | 'cut') => void;
+  onDownloadActiveGlb: () => Promise<void>;
   onNotice: (msg: string, ms?: number) => void;
 }
-
-const GITHUB_CATEGORIES = [
-  { id: 'cars', label: 'Cars' },
-  { id: 'buildings', label: 'Houses' },
-  { id: 'characters', label: 'Characters' },
-  { id: 'furniture', label: 'Interior' },
-  { id: 'sci-fi', label: 'Sci-Fi' },
-  { id: 'aircraft', label: 'Aircraft' },
-  { id: 'all', label: 'All' },
-];
 
 async function resizeImageToBase64(
   file: File,
@@ -74,62 +73,35 @@ async function resizeImageToBase64(
 export const CutterAiForgePanel: React.FC<CutterAiForgePanelProps> = ({
   onForgedBlueprint,
   onLoadedRemoteGlb,
+  onSwitchTab,
+  onDownloadActiveGlb,
   onNotice,
 }) => {
-  const [subTab, setSubTab] = useState<'forge' | 'github'>('forge');
   const [engineChoice, setEngineChoice] = useState<'rigged' | 'online_mesh'>('rigged');
-  const [animeLook, setAnimeLook] = useState(true);
+  const [animeLook, setAnimeLook] = useState(false);
   const [prompt, setPrompt] = useState('');
   const [attachedImg, setAttachedImg] = useState<{
     mimeType: string;
     data: string;
     previewUrl: string;
   } | null>(null);
-
+  const [activeBlueprint, setActiveBlueprint] = useState<ForgeBlueprint | null>(null);
   const [pipelineStage, setPipelineStage] = useState<string | null>(null);
   const [isForging, setIsForging] = useState(false);
+
   const [logs, setLogs] = useState<ForgeHistoryEntry[]>([
     {
       id: 'welcome',
       role: 'assistant',
-      text: 'Upload a photo (e.g. a GLE car, aggressive coupe, or modern house) or describe what you want. Gemini completes the unseen rear, interior, engine bay & spinning cooling fans, then sends the GLB straight onto this Cutter workbench.',
+      text: 'Upload a picture or describe ANY 3D object (car, SUV, human, house, drone, sneaker, furniture, weapon…). I reconstruct the full 360° 3D `.GLB` with realistic materials & movable parts—then you can Preview, Cut/Paint, or Download directly.',
     },
   ]);
 
-  // Free GitHub Catalog state
-  const [ghCategory, setGhCategory] = useState('cars');
-  const [ghQuery, setGhQuery] = useState('');
-  const [ghItems, setGhItems] = useState<GitHubCatalogItem[]>([]);
-  const [ghTotal, setGhTotal] = useState(0);
-  const [ghLoading, setGhLoading] = useState(false);
-  const [loadingSlug, setLoadingSlug] = useState<string | null>(null);
-
-  const loadGitHubCatalog = async (cat: string, q: string) => {
-    setGhLoading(true);
-    try {
-      const res = await fetch(
-        `/api/cutter/github-catalog?category=${encodeURIComponent(cat)}&q=${encodeURIComponent(q)}`,
-        { credentials: 'include', cache: 'no-store' },
-      );
-      if (!res.ok) throw new Error('Catalog unavailable');
-      const data = (await res.json()) as {
-        items?: GitHubCatalogItem[];
-        total?: number;
-      };
-      setGhItems(data.items ?? []);
-      setGhTotal(data.total ?? 0);
-    } catch (err) {
-      onNotice(err instanceof Error ? err.message : 'Failed loading free catalog.');
-    } finally {
-      setGhLoading(false);
-    }
-  };
+  const logsEndRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
-    if (subTab === 'github' && ghItems.length === 0 && !ghLoading) {
-      void loadGitHubCatalog(ghCategory, ghQuery);
-    }
-  }, [subTab]);
+    logsEndRef.current?.scrollIntoView({ behavior: 'smooth' });
+  }, [logs.length, pipelineStage]);
 
   const handleImagePick = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
@@ -145,25 +117,35 @@ export const CutterAiForgePanel: React.FC<CutterAiForgePanelProps> = ({
 
   const handleRunForge = async () => {
     if (!attachedImg && !prompt.trim()) {
-      onNotice('Upload a picture or write what 3D model to forge.');
+      onNotice('Upload a picture or write what 3D model to build.');
       return;
     }
 
     const userText =
       prompt.trim() ||
-      (attachedImg
-        ? 'Forge an aggressive anime 3D model from this picture with openable doors, boot, bonnet & interior.'
-        : 'Forge an aggressive anime GLE SUV');
+      'Reconstruct this uploaded picture accurately in 3D with realistic proportions, materials, and movable parts.';
+
+    const sentPreview = attachedImg?.previewUrl;
+    const isFreshPhoto = Boolean(attachedImg);
+    const blueprintContext = !isFreshPhoto && activeBlueprint ? activeBlueprint : undefined;
 
     setLogs((prev) => [
       ...prev,
-      { id: `u-${Date.now()}`, role: 'user', text: userText },
+      {
+        id: `u-${Date.now()}`,
+        role: 'user',
+        text: userText,
+        previewImage: sentPreview,
+      },
     ]);
     setIsForging(true);
 
     try {
-      // Stage 1: Gemini Vision reads photo & builds complete 360° blueprint
-      setPipelineStage('1/3 · Gemini reading photo & completing rear/interior…');
+      setPipelineStage(
+        blueprintContext
+          ? 'Updating your active 3D model from chat…'
+          : 'Analyzing photo & building 360° 3D blueprint…',
+      );
       const bpRes = await fetch('/api/cutter/forge-blueprint', {
         method: 'POST',
         credentials: 'include',
@@ -171,6 +153,7 @@ export const CutterAiForgePanel: React.FC<CutterAiForgePanelProps> = ({
         body: JSON.stringify({
           prompt: userText,
           styleMode: animeLook ? 'anime' : 'realistic',
+          currentBlueprint: blueprintContext,
           image: attachedImg
             ? { mimeType: attachedImg.mimeType, data: attachedImg.data }
             : undefined,
@@ -182,14 +165,13 @@ export const CutterAiForgePanel: React.FC<CutterAiForgePanelProps> = ({
         error?: string;
       };
       if (!bpRes.ok || !bpData.blueprint) {
-        throw new Error(bpData.error || 'Gemini could not analyze the request.');
+        throw new Error(bpData.error || 'Could not analyze request.');
       }
 
       const bp = bpData.blueprint;
 
-      // Stage 2 (Optional Online Mesh via Hugging Face if user picked online_mesh AND uploaded a photo)
       if (engineChoice === 'online_mesh' && attachedImg) {
-        setPipelineStage('2/3 · Calling free online Hugging Face 3D generator…');
+        setPipelineStage('Generating photo mesh via Hugging Face 3D…');
         const meshRes = await fetch('/api/cutter/photo-to-mesh', {
           method: 'POST',
           credentials: 'include',
@@ -209,7 +191,6 @@ export const CutterAiForgePanel: React.FC<CutterAiForgePanelProps> = ({
         };
 
         if (meshData.ok && meshData.base64Glb) {
-          setPipelineStage('3/3 · Loading generated GLB & applying Anime shader…');
           const binStr = atob(meshData.base64Glb);
           const bytes = new Uint8Array(binStr.length);
           for (let i = 0; i < binStr.length; i += 1) {
@@ -220,20 +201,22 @@ export const CutterAiForgePanel: React.FC<CutterAiForgePanelProps> = ({
             bytes.buffer,
             animeLook,
           );
+          setActiveBlueprint(null);
+          setAttachedImg(null);
+          setPrompt('');
           setLogs((prev) => [
             ...prev,
             {
               id: `a-${Date.now()}`,
               role: 'assistant',
               title: bp.title,
-              text: `Generated raw photo mesh via free online AI + loaded onto Cutter workbench! You can slice/cut, toggle Anime Look, or join with other files.`,
+              builtModel: true,
+              text: 'Generated textured 3D mesh from your photo. Tap Preview 3D, Cut/Compress, or Download .GLB below.',
             },
           ]);
-          setPrompt('');
           return;
         }
 
-        // Graceful fallback if Hugging Face free GPU queue is full/busy
         setLogs((prev) => [
           ...prev,
           {
@@ -241,25 +224,27 @@ export const CutterAiForgePanel: React.FC<CutterAiForgePanelProps> = ({
             role: 'assistant',
             text:
               meshData.error ||
-              'Free online mesh queue is busy — building your Rigged Animated Anime GLB directly instead!',
+              'Public photo mesh queue is busy — building your complete 3D model directly instead.',
           },
         ]);
       }
 
-      // Stage 3: Build Multi-Part Rigged Animated Car/House GLB with working Doors/Boot/Bonnet/Engine/Wheels
-      setPipelineStage('3/3 · Forging doors, interior, engine bay fans & animations…');
-      onForgedBlueprint(bp, animeLook);
+      setPipelineStage('Building 3D geometry, materials & interactive joints…');
+      onForgedBlueprint(bp, animeLook, Boolean(blueprintContext));
+      setActiveBlueprint(bp);
+      setAttachedImg(null);
+      setPrompt('');
 
       setLogs((prev) => [
         ...prev,
         {
           id: `a-${Date.now()}`,
           role: 'assistant',
-          title: bp.title,
-          text: `${bp.summary} Use the Doors, Bonnet, Boot & Spin buttons on the 3D viewport—or switch to Cut & Shorten to slice any piece!`,
+          title: `${bp.title} (${bp.category})`,
+          builtModel: true,
+          text: bp.summary,
         },
       ]);
-      setPrompt('');
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Forge failed.';
       setLogs((prev) => [
@@ -273,29 +258,8 @@ export const CutterAiForgePanel: React.FC<CutterAiForgePanelProps> = ({
     }
   };
 
-  const handleLoadGitHubItem = async (item: GitHubCatalogItem) => {
-    setLoadingSlug(item.slug);
-    try {
-      const res = await fetch(
-        `/api/cutter/proxy-glb?url=${encodeURIComponent(item.glbUrl)}`,
-        { credentials: 'include' },
-      );
-      if (!res.ok) {
-        const errObj = (await res.json().catch(() => ({}))) as { error?: string };
-        throw new Error(errObj.error || `Download failed (${res.status})`);
-      }
-      const buf = await res.arrayBuffer();
-      await onLoadedRemoteGlb(`${item.slug}.glb`, buf, animeLook);
-      onNotice(`Loaded "${item.name}" onto Cutter workbench!`, 2800);
-    } catch (err) {
-      onNotice(err instanceof Error ? err.message : 'Could not load GitHub GLB.', 3400);
-    } finally {
-      setLoadingSlug(null);
-    }
-  };
-
   return (
-    <div className="flex-1 min-h-0 flex flex-col">
+    <div className="w-full h-full flex flex-col bg-[#080d14] overflow-hidden">
       {/* NO accept attribute for full iOS Safari photo/file picker compatibility */}
       <input
         id={FORGE_IMAGE_INPUT_ID}
@@ -304,303 +268,227 @@ export const CutterAiForgePanel: React.FC<CutterAiForgePanelProps> = ({
         className="sr-only"
       />
 
-      {/* Sub-tabs: AI Photo Forge | Free GitHub Vault */}
-      <div className="grid grid-cols-2 gap-1 p-0.5 rounded-xl bg-[#070b11] border border-white/10 shrink-0 mb-2">
-        <button
-          type="button"
-          onClick={() => setSubTab('forge')}
-          className={`py-1.5 rounded-lg text-[11px] font-bold flex items-center justify-center gap-1.5 cursor-pointer ${
-            subTab === 'forge'
-              ? 'bg-[#172334] text-amber-300 border border-amber-400/40'
-              : 'text-slate-400 hover:text-white'
-          }`}
-        >
-          <Sparkles className="w-3.5 h-3.5" />
-          <span>Photo → 3D AI</span>
-        </button>
-        <button
-          type="button"
-          onClick={() => setSubTab('github')}
-          className={`py-1.5 rounded-lg text-[11px] font-bold flex items-center justify-center gap-1.5 cursor-pointer ${
-            subTab === 'github'
-              ? 'bg-[#172334] text-cyan-300 border border-cyan-400/40'
-              : 'text-slate-400 hover:text-white'
-          }`}
-        >
-          <Globe className="w-3.5 h-3.5" />
-          <span>Free GitHub 3D</span>
-        </button>
+      {/* Slim Chat Mode Header Bar */}
+      <div className="shrink-0 px-3 py-1.5 bg-[#0c131d] border-b border-white/10 flex items-center justify-between gap-2 flex-wrap">
+        <div className="flex items-center gap-1.5">
+          <Sparkles className="w-3.5 h-3.5 text-amber-400" />
+          <span className="text-[11px] font-bold text-white">Photo → 3D Creator</span>
+          {activeBlueprint && (
+            <button
+              type="button"
+              onClick={() => {
+                setActiveBlueprint(null);
+                onNotice('Started new object thread.');
+              }}
+              className="ml-1 px-2 py-0.5 rounded bg-cyan-500/15 border border-cyan-400/35 text-[10px] font-semibold text-cyan-200 flex items-center gap-1 cursor-pointer"
+            >
+              <PlusCircle className="w-3 h-3" />
+              <span>New</span>
+            </button>
+          )}
+        </div>
+
+        <div className="flex items-center gap-1.5">
+          <div className="flex items-center gap-0.5 bg-[#070b11] p-0.5 rounded-lg border border-white/10">
+            <button
+              type="button"
+              onClick={() => setEngineChoice('rigged')}
+              className={`px-2 py-0.5 rounded text-[10px] font-bold cursor-pointer ${
+                engineChoice === 'rigged'
+                  ? 'bg-amber-500 text-slate-950'
+                  : 'text-slate-300 hover:text-white'
+              }`}
+            >
+              AI 3D
+            </button>
+            <button
+              type="button"
+              onClick={() => setEngineChoice('online_mesh')}
+              className={`px-2 py-0.5 rounded text-[10px] font-bold cursor-pointer ${
+                engineChoice === 'online_mesh'
+                  ? 'bg-cyan-500 text-slate-950'
+                  : 'text-slate-300 hover:text-white'
+              }`}
+            >
+              HF Mesh
+            </button>
+          </div>
+
+          <button
+            type="button"
+            onClick={() => setAnimeLook((v) => !v)}
+            className={`px-2 py-0.5 rounded-lg border text-[10px] font-bold flex items-center gap-1 cursor-pointer ${
+              animeLook
+                ? 'bg-fuchsia-500/20 border-fuchsia-400/50 text-fuchsia-200'
+                : 'bg-emerald-500/15 border-emerald-400/40 text-emerald-200'
+            }`}
+          >
+            <Flame className="w-3 h-3" />
+            <span>{animeLook ? 'Anime' : 'Realistic'}</span>
+          </button>
+        </div>
       </div>
 
-      {subTab === 'forge' ? (
-        <div className="flex-1 min-h-0 flex flex-col gap-2">
-          {/* Forge Feed */}
-          <div className="flex-1 min-h-0 overflow-y-auto space-y-2 pr-0.5">
-            {logs.map((item) => (
-              <div
-                key={item.id}
-                className={`rounded-xl p-2.5 text-xs leading-relaxed border ${
-                  item.role === 'user'
-                    ? 'bg-cyan-500/12 border-cyan-400/30 text-cyan-100 ml-4'
-                    : 'bg-[#101824] border-white/10 text-slate-200 mr-2'
-                }`}
-              >
-                {item.title && (
-                  <div className="flex items-center gap-1.5 text-[11px] font-bold text-amber-300 mb-1">
-                    <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
-                    <span>{item.title}</span>
-                  </div>
-                )}
-                <p>{item.text}</p>
-              </div>
-            ))}
-
-            {pipelineStage && (
-              <div className="rounded-xl p-2.5 bg-amber-500/12 border border-amber-400/35 text-xs text-amber-200 flex items-center gap-2">
-                <Loader2 className="w-4 h-4 animate-spin shrink-0 text-amber-400" />
-                <span>{pipelineStage}</span>
-              </div>
-            )}
-          </div>
-
-          {/* Forge Controls Box */}
-          <div className="bg-[#101824] border border-white/12 rounded-xl p-2 space-y-2 shrink-0">
-            {/* Quick Mode & Anime Style Row */}
-            <div className="flex items-center justify-between gap-1.5 flex-wrap">
-              <div className="flex items-center gap-1 bg-[#080d14] p-0.5 rounded-lg border border-white/10">
-                <button
-                  type="button"
-                  onClick={() => setEngineChoice('rigged')}
-                  className={`px-2 py-1 rounded text-[10px] font-bold cursor-pointer ${
-                    engineChoice === 'rigged'
-                      ? 'bg-amber-500 text-slate-950'
-                      : 'text-slate-300 hover:text-white'
-                  }`}
-                  title="Gemini builds complete rigged car/house with opening doors, boot, engine & spinning fans"
-                >
-                  Rigged Animated GLB
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setEngineChoice('online_mesh')}
-                  className={`px-2 py-1 rounded text-[10px] font-bold cursor-pointer ${
-                    engineChoice === 'online_mesh'
-                      ? 'bg-cyan-500 text-slate-950'
-                      : 'text-slate-300 hover:text-white'
-                  }`}
-                  title="Tries free public Hugging Face Space mesh from photo (auto-falls back to Rigged Forge if queue full)"
-                >
-                  Online HF Mesh
-                </button>
-              </div>
-
-              <button
-                type="button"
-                onClick={() => setAnimeLook((v) => !v)}
-                className={`px-2 py-1 rounded-lg border text-[10px] font-bold flex items-center gap-1 cursor-pointer ${
-                  animeLook
-                    ? 'bg-fuchsia-500/20 border-fuchsia-400/50 text-fuchsia-200'
-                    : 'bg-[#080d14] border-white/10 text-slate-400'
-                }`}
-                title="Apply crisp Anime Cel-Shading & dark ink outlines"
-              >
-                <Flame className="w-3 h-3" />
-                <span>Anime: {animeLook ? 'ON' : 'OFF'}</span>
-              </button>
-            </div>
-
-            {/* Attached Reference Photo Preview */}
-            {attachedImg && (
-              <div className="flex items-center gap-2 p-1.5 rounded-lg bg-[#080e16] border border-cyan-500/30">
-                <img
-                  src={attachedImg.previewUrl}
-                  alt="Reference upload"
-                  className="w-12 h-12 rounded object-cover shrink-0 border border-white/15"
-                />
-                <div className="flex-1 min-w-0">
-                  <div className="text-[11px] font-semibold text-cyan-200 truncate">
-                    Reference photo ready
-                  </div>
-                  <div className="text-[10px] text-slate-400">
-                    Gemini will complete 360° &amp; interior
-                  </div>
-                </div>
-                <button
-                  type="button"
-                  onClick={() => setAttachedImg(null)}
-                  className="p-1 text-slate-400 hover:text-red-400 cursor-pointer"
-                >
-                  <X className="w-3.5 h-3.5" />
-                </button>
-              </div>
-            )}
-
-            {/* Quick Prompt Presets */}
-            <div className="flex items-center gap-1 overflow-x-auto pb-0.5">
-              {[
-                'Aggressive anime widebody GLE SUV with openable doors & engine fans',
-                'Aggressive anime hypercar coupe with GT wing & red calipers',
-                'Modern 2-floor anime luxury villa with furniture interior',
-              ].map((preset) => (
-                <button
-                  key={preset}
-                  type="button"
-                  onClick={() => setPrompt(preset)}
-                  className="shrink-0 px-2 py-1 rounded-lg bg-[#0a111a] hover:bg-[#142030] border border-white/10 text-[10px] text-slate-300 cursor-pointer"
-                >
-                  {preset.split(' with ')[0]}
-                </button>
-              ))}
-            </div>
-
-            {/* Prompt Input + Upload Photo + Generate CTA */}
-            <div className="flex items-end gap-1.5">
-              <label
-                htmlFor={FORGE_IMAGE_INPUT_ID}
-                className="w-9 h-9 rounded-lg bg-[#162232] hover:bg-[#1f3047] border border-cyan-400/35 text-cyan-300 flex items-center justify-center shrink-0 cursor-pointer"
-                title="Upload reference picture (car, SUV, house, object)"
-              >
-                <ImagePlus className="w-4 h-4" />
-              </label>
-
-              <textarea
-                rows={2}
-                value={prompt}
-                onChange={(e) => setPrompt(e.target.value)}
-                placeholder="Upload photo or describe aggressive anime car / house…"
-                className="flex-1 min-w-0 rounded-lg bg-[#080d14] border border-white/12 px-2.5 py-1.5 text-xs text-white placeholder:text-slate-500 resize-none focus:outline-none focus:border-cyan-400"
+      {/* Full Scrollable Chat Messages Area */}
+      <div className="flex-1 min-h-0 overflow-y-auto px-3 py-2.5 space-y-2.5">
+        {logs.map((item) => (
+          <div
+            key={item.id}
+            className={`rounded-xl p-2.5 text-xs leading-relaxed border space-y-2 max-w-[92%] ${
+              item.role === 'user'
+                ? 'bg-cyan-500/14 border-cyan-400/35 text-cyan-50 ml-auto'
+                : 'bg-[#0f1722] border-white/10 text-slate-200 mr-auto'
+            }`}
+          >
+            {item.previewImage && (
+              <img
+                src={item.previewImage}
+                alt="Uploaded reference"
+                className="w-28 h-28 rounded-lg object-cover border border-white/15"
               />
+            )}
+            {item.title && (
+              <div className="flex items-center gap-1.5 text-[11px] font-bold text-amber-300">
+                <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+                <span>{item.title}</span>
+              </div>
+            )}
+            <p>{item.text}</p>
 
-              <button
-                type="button"
-                disabled={isForging}
-                onClick={() => void handleRunForge()}
-                className="h-9 px-3 rounded-lg bg-amber-500 hover:bg-amber-400 disabled:opacity-45 text-slate-950 text-xs font-bold flex items-center gap-1 shrink-0 cursor-pointer"
-              >
-                {isForging ? (
-                  <Loader2 className="w-4 h-4 animate-spin" />
-                ) : (
-                  <Wand2 className="w-3.5 h-3.5" />
-                )}
-                <span>Forge</span>
-              </button>
-            </div>
+            {item.builtModel && (
+              <div className="flex items-center gap-1.5 flex-wrap pt-1">
+                <button
+                  type="button"
+                  onClick={() => onSwitchTab('preview')}
+                  className="h-7 px-2.5 rounded-lg bg-cyan-500 hover:bg-cyan-400 text-slate-950 text-[11px] font-bold flex items-center gap-1 cursor-pointer"
+                >
+                  <Eye className="w-3 h-3" />
+                  <span>Preview 3D</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => onSwitchTab('cut')}
+                  className="h-7 px-2.5 rounded-lg bg-[#162232] hover:bg-[#1f3047] border border-white/12 text-slate-200 text-[11px] font-semibold flex items-center gap-1 cursor-pointer"
+                >
+                  <Scissors className="w-3 h-3 text-cyan-300" />
+                  <span>Cut / Paint</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => void onDownloadActiveGlb()}
+                  className="h-7 px-2.5 rounded-lg bg-amber-500 hover:bg-amber-400 text-slate-950 text-[11px] font-bold flex items-center gap-1 cursor-pointer"
+                >
+                  <Download className="w-3 h-3" />
+                  <span>Download .GLB</span>
+                </button>
+              </div>
+            )}
           </div>
+        ))}
+
+        {pipelineStage && (
+          <div className="rounded-xl p-2.5 bg-amber-500/12 border border-amber-400/35 text-xs text-amber-200 flex items-center gap-2 max-w-[90%]">
+            <Loader2 className="w-4 h-4 animate-spin shrink-0 text-amber-400" />
+            <span>{pipelineStage}</span>
+          </div>
+        )}
+        <div ref={logsEndRef} />
+      </div>
+
+      {/* Bottom Compact Input Dock (Always Visible & Comfortable) */}
+      <div className="shrink-0 bg-[#0c131d] border-t border-white/10 p-2 space-y-1.5">
+        {attachedImg && (
+          <div className="flex items-center gap-2 p-1.5 rounded-lg bg-[#070b11] border border-cyan-500/35">
+            <img
+              src={attachedImg.previewUrl}
+              alt="Reference upload"
+              className="w-10 h-10 rounded object-cover shrink-0 border border-white/15"
+            />
+            <span className="text-[11px] text-cyan-200 flex-1 truncate">
+              Photo ready — AI will build complete 360° 3D model
+            </span>
+            <button
+              type="button"
+              onClick={() => setAttachedImg(null)}
+              className="p-1 text-slate-400 hover:text-red-400 cursor-pointer"
+            >
+              <X className="w-3.5 h-3.5" />
+            </button>
+          </div>
+        )}
+
+        <div className="flex items-center gap-1 overflow-x-auto pb-0.5">
+          {[
+            {
+              label: 'GLE SUV',
+              text: 'Metallic black Mercedes GLE widebody SUV with realistic interior, V8 engine & opening doors',
+            },
+            {
+              label: 'Human',
+              text: 'Realistic athletic man in tailored black jacket, jeans, sneakers and sunglasses',
+            },
+            {
+              label: 'Drone',
+              text: 'Carbon fiber quadcopter drone with 4 spinning rotors and gimbal camera',
+            },
+            {
+              label: 'Villa',
+              text: '2-floor modern concrete and glass villa with balcony, furniture & garage',
+            },
+          ].map((preset) => (
+            <button
+              key={preset.label}
+              type="button"
+              onClick={() => setPrompt(preset.text)}
+              className="shrink-0 px-2 py-0.5 rounded-md bg-[#121c2a] hover:bg-[#19283b] border border-white/10 text-[10px] text-slate-300 cursor-pointer"
+            >
+              {preset.label}
+            </button>
+          ))}
         </div>
-      ) : (
-        /* Free GitHub CC0 Catalog Tab */
-        <div className="flex-1 min-h-0 flex flex-col gap-2">
-          <div className="flex items-center gap-1.5 shrink-0">
-            <div className="relative flex-1">
-              <Search className="w-3.5 h-3.5 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2" />
-              <input
-                type="text"
-                value={ghQuery}
-                onChange={(e) => setGhQuery(e.target.value)}
-                onKeyDown={(e) => {
-                  if (e.key === 'Enter') void loadGitHubCatalog(ghCategory, ghQuery);
-                }}
-                placeholder="Search 3,900+ free CC0 GLB models…"
-                className="w-full h-8 pl-8 pr-2 rounded-lg bg-[#080d14] border border-white/12 text-xs text-white placeholder:text-slate-500 focus:outline-none focus:border-cyan-400"
-              />
-            </div>
-            <button
-              type="button"
-              onClick={() => void loadGitHubCatalog(ghCategory, ghQuery)}
-              className="h-8 px-2.5 rounded-lg bg-cyan-500 hover:bg-cyan-400 text-slate-950 text-xs font-bold cursor-pointer shrink-0"
-            >
-              Go
-            </button>
-          </div>
 
-          <div className="flex items-center gap-1 overflow-x-auto pb-1 shrink-0">
-            {GITHUB_CATEGORIES.map((c) => (
-              <button
-                key={c.id}
-                type="button"
-                onClick={() => {
-                  setGhCategory(c.id);
-                  void loadGitHubCatalog(c.id, ghQuery);
-                }}
-                className={`shrink-0 px-2.5 py-1 rounded-lg text-[11px] font-semibold cursor-pointer ${
-                  ghCategory === c.id
-                    ? 'bg-cyan-500 text-slate-950 font-bold'
-                    : 'bg-[#121c2a] text-slate-300 hover:text-white border border-white/8'
-                }`}
-              >
-                {c.label}
-              </button>
-            ))}
-          </div>
+        <div className="flex items-end gap-1.5">
+          <label
+            htmlFor={FORGE_IMAGE_INPUT_ID}
+            className="w-9 h-9 rounded-lg bg-[#162232] hover:bg-[#1f3047] border border-cyan-400/35 text-cyan-300 flex items-center justify-center shrink-0 cursor-pointer"
+            title="Upload picture (car, human, house, sneaker, product, anything)"
+          >
+            <ImagePlus className="w-4 h-4" />
+          </label>
 
-          <div className="flex items-center justify-between text-[10px] text-slate-400 px-0.5 shrink-0">
-            <span>{ghTotal.toLocaleString()} free CC0 models found</span>
-            <button
-              type="button"
-              onClick={() => setAnimeLook((v) => !v)}
-              className="text-fuchsia-300 font-semibold cursor-pointer"
-            >
-              Anime Load: {animeLook ? 'ON' : 'OFF'}
-            </button>
-          </div>
+          <textarea
+            rows={2}
+            value={prompt}
+            onChange={(e) => setPrompt(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === 'Enter' && !e.shiftKey) {
+                e.preventDefault();
+                void handleRunForge();
+              }
+            }}
+            placeholder={
+              activeBlueprint
+                ? 'Chat to edit color, outfit, parts or resize…'
+                : 'Upload photo or describe any 3D object…'
+            }
+            className="flex-1 min-w-0 rounded-lg bg-[#070b11] border border-white/12 px-2.5 py-1.5 text-xs text-white placeholder:text-slate-500 resize-none focus:outline-none focus:border-cyan-400"
+          />
 
-          <div className="flex-1 min-h-0 overflow-y-auto space-y-1.5 pr-0.5">
-            {ghLoading ? (
-              <div className="py-10 flex items-center justify-center gap-2 text-xs text-slate-400">
-                <Loader2 className="w-4 h-4 animate-spin text-cyan-400" />
-                <span>Loading open-source GitHub GLB vault…</span>
-              </div>
-            ) : ghItems.length === 0 ? (
-              <div className="py-8 text-center text-xs text-slate-400">
-                No matching models. Try another keyword or category.
-              </div>
+          <button
+            type="button"
+            disabled={isForging}
+            onClick={() => void handleRunForge()}
+            className="h-9 px-3 rounded-lg bg-amber-500 hover:bg-amber-400 disabled:opacity-45 text-slate-950 text-xs font-bold flex items-center gap-1 shrink-0 cursor-pointer"
+          >
+            {isForging ? (
+              <Loader2 className="w-4 h-4 animate-spin" />
             ) : (
-              ghItems.map((item) => {
-                const isThisLoading = loadingSlug === item.slug;
-                return (
-                  <div
-                    key={item.slug}
-                    className="flex items-center gap-2 p-2 rounded-xl bg-[#101824] border border-white/10 hover:border-cyan-400/35"
-                  >
-                    {item.imageUrl ? (
-                      <img
-                        src={item.imageUrl}
-                        alt={item.name}
-                        className="w-11 h-11 rounded-lg object-cover bg-[#080d14] shrink-0"
-                        loading="lazy"
-                      />
-                    ) : (
-                      <div className="w-11 h-11 rounded-lg bg-[#080d14] flex items-center justify-center shrink-0">
-                        <Car className="w-5 h-5 text-cyan-400/70" />
-                      </div>
-                    )}
-                    <div className="flex-1 min-w-0">
-                      <div className="text-xs font-semibold text-white truncate">
-                        {item.name}
-                      </div>
-                      <div className="text-[10px] text-slate-400 font-mono">
-                        {item.category} · {item.triangles.toLocaleString()} tris
-                      </div>
-                    </div>
-                    <button
-                      type="button"
-                      disabled={Boolean(loadingSlug)}
-                      onClick={() => void handleLoadGitHubItem(item)}
-                      className="h-8 px-2.5 rounded-lg bg-cyan-500 hover:bg-cyan-400 disabled:opacity-45 text-slate-950 text-[11px] font-bold shrink-0 cursor-pointer flex items-center gap-1"
-                    >
-                      {isThisLoading ? (
-                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                      ) : (
-                        <span>Load</span>
-                      )}
-                    </button>
-                  </div>
-                );
-              })
+              <Wand2 className="w-3.5 h-3.5" />
             )}
-          </div>
+            <span>{activeBlueprint && !attachedImg ? 'Edit' : 'Build'}</span>
+          </button>
         </div>
-      )}
+      </div>
     </div>
   );
 };

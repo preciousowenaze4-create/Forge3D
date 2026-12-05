@@ -1,60 +1,15 @@
 import { GoogleGenAI, Part, ThinkingLevel, Type } from '@google/genai';
 import { Client } from '@gradio/client';
+import type {
+  ForgeBlueprint,
+  ForgeCategory,
+  ForgePartMotion,
+  ForgePartShape,
+  ForgePartSpec,
+  GitHubCatalogItem,
+} from '../src/types/forge.js';
 
-export interface ForgeBlueprint {
-  category: 'car' | 'suv' | 'coupe' | 'truck' | 'house' | 'building' | 'prop';
-  title: string;
-  summary: string;
-  styleMode: 'anime' | 'realistic';
-  aggressionLevel: number; // 1..10
-  colors: {
-    primaryBody: string;
-    secondaryTrim: string;
-    accentGlow: string;
-    interiorLeather: string;
-    caliper: string;
-    rimMetal: string;
-  };
-  dimensions: {
-    length: number;
-    width: number;
-    height: number;
-    rideHeight: number;
-  };
-  vehicleSpec: {
-    bodyStyle: 'suv' | 'coupe' | 'sedan' | 'supercar' | 'truck';
-    doorCount: 2 | 4;
-    headlightStyle: 'slash_drl' | 'quad_led' | 'aggressive_halo';
-    grilleStyle: 'panamericana' | 'honeycomb_wide' | 'cyber_slit';
-    spoilerStyle: 'gt_wing' | 'ducktail' | 'roof_wing' | 'none';
-    exhaustStyle: 'quad_round' | 'dual_titanium' | 'center_f1';
-    wheelSpokes: number;
-    hasWidebody: boolean;
-    hasHoodScoop: boolean;
-    hasSunroof: boolean;
-  };
-  houseSpec: {
-    floors: 1 | 2;
-    roofStyle: 'modern_flat' | 'gabled' | 'villa_terrace';
-    hasGarage: boolean;
-    hasBalcony: boolean;
-    interiorTheme: 'modern_luxury' | 'anime_studio' | 'cozy_wood';
-  };
-  hfPrompt: string;
-}
-
-export interface GitHubCatalogItem {
-  slug: string;
-  name: string;
-  category: string;
-  categoryName: string;
-  style: string;
-  triangles: number;
-  meshes: number;
-  glbUrl: string;
-  imageUrl?: string;
-  description: string;
-}
+export type { ForgeBlueprint, ForgePartSpec, GitHubCatalogItem };
 
 const GLB_ALLOWED_HOSTS = new Set([
   'cdn.mint.gg',
@@ -141,60 +96,179 @@ function createGeminiClient(): GoogleGenAI | null {
   });
 }
 
+const VALID_SHAPES = new Set<ForgePartShape>([
+  'box',
+  'rounded_box',
+  'cylinder',
+  'sphere',
+  'capsule',
+  'cone',
+  'torus',
+  'extrude',
+]);
+
+const VALID_MOTIONS = new Set<ForgePartMotion>([
+  'none',
+  'spin_x',
+  'spin_y',
+  'spin_z',
+  'swing_door',
+  'swing_lid',
+  'bob',
+]);
+
+function normalizeCustomParts(rawParts: unknown): ForgePartSpec[] {
+  if (!Array.isArray(rawParts)) return [];
+  const out: ForgePartSpec[] = [];
+  for (let i = 0; i < Math.min(48, rawParts.length); i += 1) {
+    const p = (rawParts[i] ?? {}) as Record<string, unknown>;
+    const rawShape = String(p.shape ?? 'rounded_box').toLowerCase() as ForgePartShape;
+    const shape: ForgePartShape = VALID_SHAPES.has(rawShape) ? rawShape : 'rounded_box';
+
+    const posArr = Array.isArray(p.position) ? p.position : [0, 0.5, 0];
+    const rotArr = Array.isArray(p.rotationDeg) ? p.rotationDeg : [0, 0, 0];
+    const sclArr = Array.isArray(p.scale) ? p.scale : [0.4, 0.4, 0.4];
+    const matRaw = (p.material ?? {}) as Record<string, unknown>;
+
+    let profile2d: [number, number][] | undefined;
+    if (Array.isArray(p.profile2d) && p.profile2d.length >= 3) {
+      const cleaned: [number, number][] = [];
+      for (const pt of p.profile2d.slice(0, 24)) {
+        if (Array.isArray(pt) && pt.length >= 2) {
+          cleaned.push([
+            clampNum(Number(pt[0]), -12, 12, 0),
+            clampNum(Number(pt[1]), -12, 12, 0),
+          ]);
+        }
+      }
+      if (cleaned.length >= 3) profile2d = cleaned;
+    }
+
+    const rawMotion = String(p.motion ?? 'none').toLowerCase() as ForgePartMotion;
+    const motion: ForgePartMotion = VALID_MOTIONS.has(rawMotion) ? rawMotion : 'none';
+
+    out.push({
+      id:
+        typeof p.id === 'string' && p.id.trim()
+          ? p.id.trim().replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 32)
+          : `part_${i + 1}`,
+      name:
+        typeof p.name === 'string' && p.name.trim()
+          ? p.name.trim().slice(0, 40)
+          : `Part ${i + 1}`,
+      parentId:
+        typeof p.parentId === 'string' && p.parentId.trim()
+          ? p.parentId.trim().replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 32)
+          : undefined,
+      shape,
+      position: [
+        clampNum(Number(posArr[0]), -20, 20, 0),
+        clampNum(Number(posArr[1]), -20, 20, 0.5),
+        clampNum(Number(posArr[2]), -20, 20, 0),
+      ],
+      rotationDeg: [
+        clampNum(Number(rotArr[0]), -360, 360, 0),
+        clampNum(Number(rotArr[1]), -360, 360, 0),
+        clampNum(Number(rotArr[2]), -360, 360, 0),
+      ],
+      scale: [
+        clampNum(Number(sclArr[0]), 0.02, 24, 0.4),
+        clampNum(Number(sclArr[1]), 0.02, 24, 0.4),
+        clampNum(Number(sclArr[2]), 0.02, 24, 0.4),
+      ],
+      profile2d,
+      material: {
+        color: sanitizeHex(matRaw.color, '#94a3b8'),
+        metalness: clampNum(Number(matRaw.metalness), 0, 1, 0.25),
+        roughness: clampNum(Number(matRaw.roughness), 0.04, 1, 0.45),
+        emissive: matRaw.emissive ? sanitizeHex(matRaw.emissive, '#000000') : undefined,
+        emissiveIntensity: clampNum(Number(matRaw.emissiveIntensity), 0, 5, 0),
+        opacity: clampNum(Number(matRaw.opacity), 0.1, 1, 1),
+      },
+      motion,
+    });
+  }
+  return out;
+}
+
 function normalizeBlueprint(
   raw: Record<string, unknown>,
-  styleMode: 'anime' | 'realistic',
+  styleMode: 'realistic' | 'anime',
 ): ForgeBlueprint {
-  const rawCat = String(raw.category ?? 'suv').toLowerCase();
-  const validCats = new Set([
+  const rawCat = String(raw.category ?? 'custom').toLowerCase();
+  const validCats = new Set<ForgeCategory>([
     'car',
     'suv',
     'coupe',
     'truck',
     'house',
     'building',
-    'prop',
+    'human',
+    'custom',
   ]);
-  const category = (validCats.has(rawCat) ? rawCat : 'suv') as ForgeBlueprint['category'];
+  const mappedCat =
+    rawCat === 'person' || rawCat === 'character' || rawCat === 'man' || rawCat === 'woman'
+      ? 'human'
+      : rawCat === 'prop' || rawCat === 'object'
+        ? 'custom'
+        : rawCat;
+  const category = (validCats.has(mappedCat as ForgeCategory)
+    ? mappedCat
+    : 'custom') as ForgeCategory;
 
   const colorsRaw = (raw.colors ?? {}) as Record<string, unknown>;
   const dimsRaw = (raw.dimensions ?? {}) as Record<string, unknown>;
   const vehRaw = (raw.vehicleSpec ?? {}) as Record<string, unknown>;
   const houseRaw = (raw.houseSpec ?? {}) as Record<string, unknown>;
+  const humanRaw = (raw.humanSpec ?? {}) as Record<string, unknown>;
 
   const bodyStyles = new Set(['suv', 'coupe', 'sedan', 'supercar', 'truck']);
-  const rawBody = String(vehRaw.bodyStyle ?? (category === 'suv' ? 'suv' : category === 'truck' ? 'truck' : 'coupe')).toLowerCase();
+  const rawBody = String(
+    vehRaw.bodyStyle ?? (category === 'suv' ? 'suv' : category === 'truck' ? 'truck' : 'coupe'),
+  ).toLowerCase();
   const bodyStyle = (bodyStyles.has(rawBody) ? rawBody : 'suv') as ForgeBlueprint['vehicleSpec']['bodyStyle'];
 
   const isHouse = category === 'house' || category === 'building';
+  const isHuman = category === 'human';
+
+  const defaultTitle = isHouse
+    ? 'Modern Architectural Villa'
+    : isHuman
+      ? 'Articulated Human Figure'
+      : category === 'custom'
+        ? 'Custom Precision 3D Asset'
+        : 'Sports Widebody GT';
 
   return {
     category,
     title:
       typeof raw.title === 'string' && raw.title.trim()
-        ? raw.title.trim().slice(0, 60)
-        : isHouse
-          ? 'Anime Luxury Villa'
-          : 'Anime Widebody GT',
+        ? raw.title.trim().slice(0, 64)
+        : defaultTitle,
     summary:
       typeof raw.summary === 'string' && raw.summary.trim()
         ? raw.summary.trim()
-        : 'Forged complete 360-degree animated model with openable doors, interior & mechanical details.',
+        : 'Constructed full 360-degree 3D model with realistic materials and interactive movable parts.',
     styleMode,
-    aggressionLevel: Math.round(clampNum(raw.aggressionLevel, 1, 10, 8)),
+    aggressionLevel: Math.round(clampNum(raw.aggressionLevel, 1, 10, 6)),
     colors: {
-      primaryBody: sanitizeHex(colorsRaw.primaryBody, '#e11d48'),
-      secondaryTrim: sanitizeHex(colorsRaw.secondaryTrim, '#111827'),
-      accentGlow: sanitizeHex(colorsRaw.accentGlow, '#22d3ee'),
-      interiorLeather: sanitizeHex(colorsRaw.interiorLeather, '#7f1d1d'),
-      caliper: sanitizeHex(colorsRaw.caliper, '#ef4444'),
+      primaryBody: sanitizeHex(colorsRaw.primaryBody, '#1f2937'),
+      secondaryTrim: sanitizeHex(colorsRaw.secondaryTrim, '#0f172a'),
+      accentGlow: sanitizeHex(colorsRaw.accentGlow, '#38bdf8'),
+      interiorLeather: sanitizeHex(colorsRaw.interiorLeather, '#451a03'),
+      caliper: sanitizeHex(colorsRaw.caliper, '#dc2626'),
       rimMetal: sanitizeHex(colorsRaw.rimMetal, '#cbd5e1'),
     },
     dimensions: {
-      length: clampNum(dimsRaw.length, 2.2, 18, isHouse ? 9.2 : 4.75),
-      width: clampNum(dimsRaw.width, 1.4, 16, isHouse ? 8.0 : 2.12),
-      height: clampNum(dimsRaw.height, 1.0, 14, isHouse ? 5.6 : bodyStyle === 'suv' ? 1.72 : 1.32),
-      rideHeight: clampNum(dimsRaw.rideHeight, 0.08, 0.45, bodyStyle === 'suv' ? 0.24 : 0.14),
+      length: clampNum(dimsRaw.length, 0.3, 18, isHouse ? 9.2 : isHuman ? 0.55 : 4.78),
+      width: clampNum(dimsRaw.width, 0.3, 16, isHouse ? 8.0 : isHuman ? 0.65 : 2.08),
+      height: clampNum(
+        dimsRaw.height,
+        0.3,
+        14,
+        isHouse ? 5.8 : isHuman ? 1.78 : bodyStyle === 'suv' ? 1.72 : 1.32,
+      ),
+      rideHeight: clampNum(dimsRaw.rideHeight, 0, 0.6, bodyStyle === 'suv' ? 0.24 : 0.14),
     },
     vehicleSpec: {
       bodyStyle,
@@ -222,8 +296,8 @@ function normalizeBlueprint(
         ? String(vehRaw.exhaustStyle)
         : 'quad_round') as ForgeBlueprint['vehicleSpec']['exhaustStyle'],
       wheelSpokes: Math.round(clampNum(vehRaw.wheelSpokes, 5, 10, 6)),
-      hasWidebody: vehRaw.hasWidebody !== false,
-      hasHoodScoop: vehRaw.hasHoodScoop !== false,
+      hasWidebody: Boolean(vehRaw.hasWidebody),
+      hasHoodScoop: Boolean(vehRaw.hasHoodScoop),
       hasSunroof: vehRaw.hasSunroof !== false,
     },
     houseSpec: {
@@ -241,10 +315,35 @@ function normalizeBlueprint(
         ? String(houseRaw.interiorTheme)
         : 'modern_luxury') as ForgeBlueprint['houseSpec']['interiorTheme'],
     },
+    humanSpec: {
+      buildType: (['athletic', 'slim', 'heavy', 'armored'].includes(String(humanRaw.buildType))
+        ? String(humanRaw.buildType)
+        : 'athletic') as ForgeBlueprint['humanSpec']['buildType'],
+      height: clampNum(humanRaw.height, 1.2, 2.5, 1.78),
+      hairStyle: (['short', 'long', 'fade', 'helmet', 'cap', 'none'].includes(
+        String(humanRaw.hairStyle),
+      )
+        ? String(humanRaw.hairStyle)
+        : 'fade') as ForgeBlueprint['humanSpec']['hairStyle'],
+      outfitStyle: (['streetwear', 'suit', 'tactical', 'sportswear', 'casual'].includes(
+        String(humanRaw.outfitStyle),
+      )
+        ? String(humanRaw.outfitStyle)
+        : 'streetwear') as ForgeBlueprint['humanSpec']['outfitStyle'],
+      skinTone: sanitizeHex(humanRaw.skinTone, '#c68642'),
+      hairColor: sanitizeHex(humanRaw.hairColor, '#1c1917'),
+      shirtColor: sanitizeHex(humanRaw.shirtColor, sanitizeHex(colorsRaw.primaryBody, '#1e293b')),
+      pantsColor: sanitizeHex(humanRaw.pantsColor, '#111827'),
+      shoesColor: sanitizeHex(humanRaw.shoesColor, '#f8fafc'),
+      hasJacket: Boolean(humanRaw.hasJacket),
+      hasGlasses: Boolean(humanRaw.hasGlasses),
+      hasBackpack: Boolean(humanRaw.hasBackpack),
+    },
+    customParts: normalizeCustomParts(raw.customParts),
     hfPrompt:
       typeof raw.hfPrompt === 'string' && raw.hfPrompt.trim()
         ? raw.hfPrompt.trim()
-        : 'Aggressive anime widebody SUV with sporty wheels and dramatic vents',
+        : 'Highly detailed realistic 3D studio model with accurate proportions',
   };
 }
 
@@ -262,13 +361,14 @@ export async function handleForgeBlueprintRequest(body: unknown): Promise<{
 
   const req = (body ?? {}) as {
     prompt?: string;
-    styleMode?: 'anime' | 'realistic';
+    styleMode?: 'realistic' | 'anime';
     image?: { mimeType?: string; data?: string };
+    currentBlueprint?: ForgeBlueprint;
   };
 
   const promptText = String(req.prompt ?? '').trim();
-  const styleMode: 'anime' | 'realistic' =
-    req.styleMode === 'realistic' ? 'realistic' : 'anime';
+  const styleMode: 'realistic' | 'anime' =
+    req.styleMode === 'anime' ? 'anime' : 'realistic';
 
   const parts: Part[] = [];
   if (req.image?.data && typeof req.image.data === 'string') {
@@ -284,26 +384,40 @@ export async function handleForgeBlueprintRequest(body: unknown): Promise<{
   }
 
   const systemInstruction = [
-    'You are the Stage-1 Gemini 3D Master Blueprint Architect.',
-    'When the user uploads a photo (e.g., of a Mercedes GLE SUV, sports car, truck, or modern house) or describes an object:',
-    '1. Extract exact colors, body stance, vehicle silhouette (suv/coupe/sedan/supercar/truck) or house architecture.',
-    '2. Even if the photo only shows the front or one side, intelligently complete the unseen rear, widebody fenders, rear diffuser, quad exhausts, spoiler, full interior seats/dashboard/steering, and twin-turbo engine bay with spinning cooling fans (or house interior rooms).',
-    `3. Style mode requested: "${styleMode}". When aggressive or anime is desired, push aggressionLevel high (8-10), widen fenders, add aero vents, and choose striking caliper/accent glow colors.`,
-    '4. Output strictly JSON matching the schema.',
+    'You are the Universal 3D Reconstruction & CAD Blueprint Architect.',
+    'Carefully inspect the uploaded photo (and/or user prompt) and build a mature, realistic, accurately proportioned 3D reconstruction:',
+    '- NEVER turn non-car objects into cars! Classify accurately:',
+    '  1. "car" | "suv" | "coupe" | "truck": for automobiles/SUVs/trucks -> populate vehicleSpec, colors, dimensions (complete the unseen rear, diffuser, exhausts, interior seats/dash/steering, engine bay & fans).',
+    '  2. "house" | "building": for homes, villas, buildings -> populate houseSpec, colors, dimensions (complete full rooms, furniture, doors, garage, roof).',
+    '  3. "human": for people, characters, soldiers, avatars, athletes, superheroes -> populate humanSpec (exact skinTone, outfitStyle, hairStyle, hairColor, shirtColor, pantsColor, shoesColor, jacket/glasses/backpack).',
+    '  4. "custom": for ANY OTHER OBJECT (motorbike, sneaker, drone, helicopter, jet, wristwatch, armchair, sofa, table, weapon/sword, guitar, robot, bottle, trophy, camera, bag, lamp, tree, creature, etc.) -> construct 14 to 40 precise hierarchical 3D parts inside `customParts[]` so the assembled 3D shape matches the exact object silhouette, curves (using `extrude` with `profile2d` or `lathe`/tapered `cylinder`/`capsule`/`rounded_box`/`torus`), exact sampled colors, metalness/roughness, and animated motion (`spin_x`/`spin_y`/`spin_z`/`swing_door`/`swing_lid`).',
+    '- Also for ANY model (`car`/`house`/`human`), you may include extra `customParts[]` attachments (roof racks, luggage, furniture, held accessories) if the user asked for extra custom parts.',
+    '- Coordinates for `customParts[]`: Y is UP, ground floor is Y = 0 (all parts must sit cleanly on or above Y = 0), Z is forward (+Z front, -Z rear), X is left/right. `scale` is full dimensions `[widthX, heightY, depthZ]` in meters.',
+    '- Keep styling mature and true-to-life unless the user asks for stylized/anime.',
+    '- Output strictly JSON matching the schema.',
   ].join('\n');
+
+  if (req.currentBlueprint) {
+    parts.push({
+      text: `CURRENT ACTIVE 3D MODEL JSON (modify this model according to the user's follow-up instruction unless they ask for a brand-new object or upload a new distinct photo):\n${JSON.stringify(req.currentBlueprint)}`,
+    });
+  }
 
   parts.push({
     text:
       promptText ||
       (req.image?.data
-        ? `Analyze this uploaded image and forge an aggressive ${styleMode} 3D rigged blueprint completing the entire 360 body, interior, engine & animated parts.`
-        : `Forge an aggressive ${styleMode} widebody sports SUV blueprint with openable doors, bonnet, boot, spinning engine fans & full interior.`),
+        ? `Analyze this uploaded image carefully and reconstruct the exact 3D model (${styleMode} finish), completing any unseen sides, back, interior or moving parts.`
+        : `Design a realistic ${styleMode} 3D model with refined proportions and movable interactive components.`),
   });
 
   const schema = {
     type: Type.OBJECT,
     properties: {
-      category: { type: Type.STRING, description: 'car | suv | coupe | truck | house | building | prop' },
+      category: {
+        type: Type.STRING,
+        description: 'car | suv | coupe | truck | house | building | human | custom',
+      },
       title: { type: Type.STRING },
       summary: { type: Type.STRING },
       aggressionLevel: { type: Type.INTEGER },
@@ -352,6 +466,55 @@ export async function handleForgeBlueprintRequest(body: unknown): Promise<{
           interiorTheme: { type: Type.STRING },
         },
       },
+      humanSpec: {
+        type: Type.OBJECT,
+        properties: {
+          buildType: { type: Type.STRING },
+          height: { type: Type.NUMBER },
+          hairStyle: { type: Type.STRING },
+          outfitStyle: { type: Type.STRING },
+          skinTone: { type: Type.STRING },
+          hairColor: { type: Type.STRING },
+          shirtColor: { type: Type.STRING },
+          pantsColor: { type: Type.STRING },
+          shoesColor: { type: Type.STRING },
+          hasJacket: { type: Type.BOOLEAN },
+          hasGlasses: { type: Type.BOOLEAN },
+          hasBackpack: { type: Type.BOOLEAN },
+        },
+      },
+      customParts: {
+        type: Type.ARRAY,
+        items: {
+          type: Type.OBJECT,
+          properties: {
+            id: { type: Type.STRING },
+            name: { type: Type.STRING },
+            parentId: { type: Type.STRING },
+            shape: { type: Type.STRING },
+            position: { type: Type.ARRAY, items: { type: Type.NUMBER } },
+            rotationDeg: { type: Type.ARRAY, items: { type: Type.NUMBER } },
+            scale: { type: Type.ARRAY, items: { type: Type.NUMBER } },
+            profile2d: {
+              type: Type.ARRAY,
+              items: { type: Type.ARRAY, items: { type: Type.NUMBER } },
+            },
+            material: {
+              type: Type.OBJECT,
+              properties: {
+                color: { type: Type.STRING },
+                metalness: { type: Type.NUMBER },
+                roughness: { type: Type.NUMBER },
+                emissive: { type: Type.STRING },
+                emissiveIntensity: { type: Type.NUMBER },
+                opacity: { type: Type.NUMBER },
+              },
+            },
+            motion: { type: Type.STRING },
+          },
+          required: ['id', 'name', 'shape', 'position', 'scale', 'material'],
+        },
+      },
       hfPrompt: { type: Type.STRING },
     },
     required: ['category', 'title', 'summary', 'colors', 'dimensions'],
@@ -365,7 +528,7 @@ export async function handleForgeBlueprintRequest(body: unknown): Promise<{
         systemInstruction,
         responseMimeType: 'application/json',
         responseSchema: schema,
-        abortSignal: AbortSignal.timeout(18000),
+        abortSignal: AbortSignal.timeout(22000),
         ...(model === 'gemini-4-hydrogen'
           ? { thinkingConfig: { thinkingLevel: ThinkingLevel.LOW } }
           : {}),
@@ -438,7 +601,7 @@ export async function handlePhotoToMeshRequest(body: unknown): Promise<{
           : undefined,
       ),
       new Promise<never>((_, rej) =>
-        setTimeout(() => rej(new Error('Public 3D queue connection timed out.')), 12000),
+        setTimeout(() => rej(new Error('Public 3D queue connection timed out.')), 9000),
       ),
     ]);
 
@@ -447,7 +610,7 @@ export async function handlePhotoToMeshRequest(body: unknown): Promise<{
       client.predict(endpoint, {
         caption: String(req.caption ?? '').slice(0, 200),
         image: imgBlob,
-        steps: 20,
+        steps: 18,
         guidance_scale: 5.5,
         seed: Math.floor(Math.random() * 10000),
         octree_resolution: 200,
@@ -457,8 +620,8 @@ export async function handlePhotoToMeshRequest(body: unknown): Promise<{
       }),
       new Promise<never>((_, rej) =>
         setTimeout(
-          () => rej(new Error('Free public 3D GPU queue is currently busy or timed out.')),
-          38000,
+          () => rej(new Error('Free public 3D GPU queue is currently busy.')),
+          19000,
         ),
       ),
     ]);
@@ -490,7 +653,7 @@ export async function handlePhotoToMeshRequest(body: unknown): Promise<{
           ok: false,
           busy: true,
           error:
-            'Public Hugging Face 3D generator did not return a mesh file (free daily GPU queue may be full). Your Rigged Anime Forge GLB is ready instead!',
+            'Public Hugging Face 3D generator did not return a mesh file (free daily GPU queue may be full). Building your Gemini 3D model directly instead!',
         },
       };
     }
@@ -509,7 +672,7 @@ export async function handlePhotoToMeshRequest(body: unknown): Promise<{
 
     const dl = await fetch(safeUrl.toString(), {
       redirect: 'error',
-      signal: AbortSignal.timeout(20000),
+      signal: AbortSignal.timeout(15000),
     });
     if (!dl.ok) {
       throw new Error(`Failed downloading generated mesh (${dl.status}).`);
@@ -536,7 +699,7 @@ export async function handlePhotoToMeshRequest(body: unknown): Promise<{
       payload: {
         ok: false,
         busy: true,
-        error: `Free online 3D GPU queue notice: ${rawMsg}. Use Rigged Anime Forge for instant animated GLBs anytime.`,
+        error: `Free online 3D GPU queue notice: ${rawMsg}. Using Gemini 3D Reconstruction instead.`,
       },
     };
   }
