@@ -12,6 +12,7 @@ import {
   RotateCcw,
   RotateCw,
   Save,
+  Scissors,
   SlidersHorizontal,
   Volume2,
   VolumeX,
@@ -82,6 +83,8 @@ export const TopToolbar: React.FC<TopToolbarProps> = ({
   const [toolsMenuOpen, setToolsMenuOpen] = useState(false);
   const headerRef = useRef<HTMLDivElement | null>(null);
 
+  const swipeStartRef = useRef<{ x: number; y: number } | null>(null);
+
   useEffect(() => {
     const handleOutside = (e: MouseEvent) => {
       if (headerRef.current && !headerRef.current.contains(e.target as Node)) {
@@ -95,6 +98,20 @@ export const TopToolbar: React.FC<TopToolbarProps> = ({
   return (
     <header
       ref={headerRef}
+      onTouchStart={(e) => {
+        const t = e.touches[0];
+        swipeStartRef.current = { x: t.clientX, y: t.clientY };
+      }}
+      onTouchEnd={(e) => {
+        if (!swipeStartRef.current) return;
+        const t = e.changedTouches[0];
+        const dx = t.clientX - swipeStartRef.current.x;
+        const dy = Math.abs(t.clientY - swipeStartRef.current.y);
+        swipeStartRef.current = null;
+        if (dx < -90 && dy < 50) {
+          onSetMode('cutter');
+        }
+      }}
       style={{ paddingRight: 'max(0.625rem, var(--sar))' }}
       className="h-11 shrink-0 bg-[#11141c] border-b border-white/10 px-2.5 flex items-center justify-between gap-2 z-20 relative"
     >
@@ -136,6 +153,17 @@ export const TopToolbar: React.FC<TopToolbarProps> = ({
             );
           })}
         </div>
+
+        <button
+          type="button"
+          onClick={() => onSetMode('cutter')}
+          className="inline-flex items-center gap-1.5 px-2.5 h-8 rounded-xl bg-cyan-500/15 hover:bg-cyan-500/25 border border-cyan-400/35 text-xs font-semibold text-cyan-200 whitespace-nowrap shrink-0 cursor-pointer transition-colors"
+          title="Swipe to separate 3D Cutter & Joiner Workshop (cut, shorten & join up to 20 files)"
+        >
+          <Scissors className="w-3.5 h-3.5 text-cyan-300" />
+          <span className="hidden sm:inline">Cutter &amp; Join</span>
+          <span className="sm:hidden">Cut</span>
+        </button>
 
         {trackingLabel && trackingMode !== 'off' && (
           <button
@@ -246,6 +274,18 @@ export const TopToolbar: React.FC<TopToolbarProps> = ({
               )}
 
               <div className="border-t border-white/10 pt-1.5 space-y-1">
+                <button
+                  type="button"
+                  onClick={() => {
+                    onSetMode('cutter');
+                    setToolsMenuOpen(false);
+                  }}
+                  className="w-full px-2.5 py-2 rounded-xl hover:bg-cyan-500/15 text-xs text-cyan-200 flex items-center gap-2.5 cursor-pointer"
+                >
+                  <Scissors className="w-4 h-4 text-cyan-400 shrink-0" />
+                  <span>Open 3D Cutter &amp; Joiner</span>
+                </button>
+
                 <button
                   type="button"
                   onClick={() => {

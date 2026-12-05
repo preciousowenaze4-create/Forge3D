@@ -1,4 +1,5 @@
 import React, { useEffect, useRef, useState, useCallback } from 'react';
+import { AnimatePresence, motion } from 'motion/react';
 import {
   AlertTriangle,
   ArrowDown,
@@ -73,6 +74,7 @@ import { CodeEditorPanel } from './components/CodeEditorPanel';
 import { AxisGizmoWidget } from './components/AxisGizmoWidget';
 import { OfflineIndicator } from './components/PWAInstallButton';
 import { AuthGateModal, AuthSession } from './components/AuthGateModal';
+import { MeshCutterStudio } from './components/MeshCutterStudio';
 import { CatalogAssetItem } from './data/assetCatalog';
 
 const UPLOAD_INPUT_ID = 'forge-direct-upload-input';
@@ -2454,6 +2456,31 @@ export default function App() {
           </div>
         </div>
       </div>
+
+      {/* Separate 3D Cutter & Joiner Section (slides horizontally like swiping to another screen) */}
+      <AnimatePresence>
+        {mode === 'cutter' && (
+          <motion.section
+            key="mesh-cutter-section"
+            initial={{ x: '100%' }}
+            animate={{ x: 0 }}
+            exit={{ x: '100%' }}
+            transition={{ type: 'spring', stiffness: 320, damping: 32 }}
+            className="fixed inset-0 z-40 bg-[#080d14] flex flex-col"
+          >
+            <MeshCutterStudio
+              isLandscape={isLandscape}
+              isDesktop={isDesktop}
+              onBackToBuilder={() => handleSetMode('edit')}
+              onSendToBuilder={async (file) => {
+                handleSetMode('edit');
+                await handleUploadFiles([file]);
+                showToast('Added combined model to Builder floor!', 3200);
+              }}
+            />
+          </motion.section>
+        )}
+      </AnimatePresence>
     </div>
   );
 }

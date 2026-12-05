@@ -1852,6 +1852,7 @@ export class UnitySceneEngine {
 
   private handleResize(): void {
     if (this.disposed) return;
+    if (this.container.clientWidth === 0 || this.container.clientHeight === 0) return;
     const width = Math.max(this.container.clientWidth, 1);
     const height = Math.max(this.container.clientHeight, 1);
     this.camera.aspect = width / height;

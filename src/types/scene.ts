@@ -1,5 +1,5 @@
 export type TransformTool = 'hand' | 'move' | 'rotate' | 'scale';
-export type EditorMode = 'edit' | 'play' | 'code';
+export type EditorMode = 'edit' | 'play' | 'code' | 'cutter';
 export type SkyPreset = 'studio' | 'daylight' | 'sunset' | 'night';
 export type CameraPreset = 'hero' | 'top' | 'front' | 'side' | 'rear';
 export type CameraTrackMode = 'off' | 'chase' | 'side' | 'top' | 'orbit';
