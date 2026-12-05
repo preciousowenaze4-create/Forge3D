@@ -331,7 +331,12 @@ export const MeshCutterStudio: React.FC<MeshCutterStudioProps> = ({
   );
 
   const handleLoadedRemoteGlb = useCallback(
-    async (fileName: string, buffer: ArrayBuffer, animeStyle: boolean) => {
+    async (
+      fileName: string,
+      buffer: ArrayBuffer,
+      animeStyle: boolean,
+      photoOptions?: { photoPreviewUrl?: string; blueprint?: ForgeBlueprint | null },
+    ) => {
       const engine = engineRef.current;
       if (!engine) return;
       const summary = await engine.addUploadedFile(
@@ -340,6 +345,7 @@ export const MeshCutterStudio: React.FC<MeshCutterStudioProps> = ({
         'glb',
         'model/gltf-binary',
         animeStyle,
+        photoOptions,
       );
       showNotice(`Loaded #${summary.fileNumber}`, 2400);
     },

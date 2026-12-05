@@ -25,6 +25,8 @@ import {
   stripAnimeOutlines,
 } from './animeShader';
 import { RiggedForgeResult } from './riggedForgeBuilder';
+import { applyPhotoProjectionIfUntextured } from './photoColorProjector';
+import type { ForgeBlueprint } from '../types/forge';
 
 export const MAX_CUTTER_FILES = 20;
 
@@ -984,6 +986,7 @@ export class MeshCutterEngine {
     format: UploadedAssetFormat,
     mimeType = 'image/png',
     animeStyle = false,
+    photoOptions?: { photoPreviewUrl?: string; blueprint?: ForgeBlueprint | null },
   ): Promise<CutterFileSummary> {
     if (this.files.size >= MAX_CUTTER_FILES) {
       throw new Error(`Maximum of ${MAX_CUTTER_FILES} files reached in workshop.`);
@@ -1005,6 +1008,13 @@ export class MeshCutterEngine {
       );
       rawModel = gltf.scene;
       animations = gltf.animations;
+      if (photoOptions?.photoPreviewUrl) {
+        await applyPhotoProjectionIfUntextured(
+          rawModel,
+          photoOptions.photoPreviewUrl,
+          photoOptions.blueprint,
+        );
+      }
     } else if (format === 'obj') {
       const text = new TextDecoder().decode(buffer);
       rawModel = this.objLoader.parse(text);

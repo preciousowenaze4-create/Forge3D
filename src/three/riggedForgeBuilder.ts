@@ -386,161 +386,265 @@ function buildCarRig(bp: ForgeBlueprint): RiggedForgeResult {
 
   const frontAxleZ = L * 0.315;
   const rearAxleZ = -L * 0.315;
-  const beltY = groundClear + (isSuv ? 0.72 : 0.55);
-  const roofY = groundClear + H - wheelRadius * 0.1;
-  const floorY = groundClear + 0.07;
+  const beltY = groundClear + (isSuv ? 0.72 : 0.56);
+  const roofY = groundClear + H - wheelRadius * 0.06;
+  const floorY = groundClear + 0.06;
+  const frontZ = L * 0.475;
+  const rearZ = -L * 0.475;
+  const windshieldBaseZ = frontAxleZ - 0.24;
+  const windshieldTopZ = windshieldBaseZ - (isSuv ? 0.58 : 0.76);
+  const rearRoofZ = isSuv ? rearAxleZ - 0.22 : rearAxleZ + 0.06;
+  const hoodFrontY = beltY - (isSuv ? 0.14 : 0.2);
 
-  // 1. Sculpted Chassis & Side Greenhouse Silhouette
+  const headlampWhiteMat = makeMat('#f8fafc', 0.12, 0.08, {
+    emissive: '#ffffff',
+    emissiveIntensity: 2.2,
+    clearcoat: 1,
+  });
+  const tailGlassMat = makeMat('#b91c1c', 0.18, 0.12, {
+    emissive: '#ef4444',
+    emissiveIntensity: 2.0,
+    clearcoat: 1,
+  });
+  const blackGlossMat = makeMat('#0a0d12', 0.35, 0.12, { clearcoat: 0.95 });
+
+  // 1. Continuous Watertight Sculpted Automotive Monocoque Shell (Zero gaps or sticks!)
   const chassisGroup = new THREE.Group();
   chassisGroup.name = 'Chassis_Body';
 
-  const coreFloor = new THREE.Mesh(
-    roundedBox(W * 0.84, 0.12, L * 0.88, 0.03),
-    trimMat,
-  );
-  coreFloor.name = 'FloorPan';
-  coreFloor.position.set(0, floorY, 0);
-  coreFloor.castShadow = true;
-  chassisGroup.add(coreFloor);
+  const bodyProfile: [number, number][] = isTruck
+    ? [
+        [frontZ + 0.1, floorY + 0.04],
+        [frontZ + 0.14, hoodFrontY * 0.72],
+        [frontZ + 0.06, hoodFrontY],
+        [windshieldBaseZ, beltY],
+        [windshieldTopZ, roofY],
+        [0.05, roofY],
+        [0.0, beltY + 0.04],
+        [rearZ - 0.06, beltY + 0.02],
+        [rearZ - 0.1, floorY + 0.14],
+        [rearZ + 0.02, floorY],
+        [frontZ - 0.06, floorY],
+      ]
+    : [
+        [frontZ + 0.12, floorY + 0.04],
+        [frontZ + 0.15, floorY + (hoodFrontY - floorY) * 0.58],
+        [frontZ + 0.05, hoodFrontY],
+        [windshieldBaseZ + 0.02, beltY],
+        [windshieldTopZ, roofY],
+        [rearRoofZ, roofY - (isSuv ? 0.03 : 0.08)],
+        [rearZ + 0.08, beltY + 0.1],
+        [rearZ - 0.08, beltY - 0.04],
+        [rearZ - 0.11, floorY + 0.14],
+        [rearZ + 0.02, floorY],
+        [frontZ - 0.04, floorY],
+      ];
 
-  // Side skirts between wheels
-  const skirtLen = Math.max(1.2, frontAxleZ - rearAxleZ - wheelRadius * 2.38);
+  const shellGeo = createExtrudedProfile(bodyProfile, W * 0.84, 0.11);
+  // Vertex-sculpt the extruded monocoque for realistic automotive tumblehome & nose/tail taper
+  const sPos = shellGeo.getAttribute('position');
+  for (let i = 0; i < sPos.count; i += 1) {
+    let x = sPos.getX(i);
+    const y = sPos.getY(i);
+    const z = sPos.getZ(i);
+
+    // Cabin tumblehome: smoothly narrow upper greenhouse above beltY
+    if (y > beltY) {
+      const tCabin = THREE.MathUtils.clamp((y - beltY) / Math.max(0.15, roofY - beltY), 0, 1);
+      x *= 1 - tCabin * 0.18;
+    }
+
+    // Plan-view nose & tail aerodynamic corner wrap
+    if (z > frontAxleZ) {
+      const tFront = THREE.MathUtils.clamp((z - frontAxleZ) / Math.max(0.2, frontZ + 0.15 - frontAxleZ), 0, 1);
+      x *= 1 - tFront * tFront * 0.12;
+    } else if (z < rearAxleZ) {
+      const tRear = THREE.MathUtils.clamp((rearAxleZ - z) / Math.max(0.2, rearAxleZ - (rearZ - 0.12)), 0, 1);
+      x *= 1 - tRear * tRear * 0.11;
+    }
+
+    sPos.setX(i, x);
+  }
+  sPos.needsUpdate = true;
+  shellGeo.computeVertexNormals();
+
+  const monocoqueMesh = new THREE.Mesh(shellGeo, bodyMat);
+  monocoqueMesh.name = 'SculptedBodyShell';
+  monocoqueMesh.castShadow = true;
+  monocoqueMesh.receiveShadow = true;
+  chassisGroup.add(monocoqueMesh);
+
+  // Full-width lower rocker panels & sculpted fender haunches
+  const bodyCoreSideLen = Math.max(1.2, frontAxleZ - rearAxleZ - wheelRadius * 2.15);
   for (const sx of [-1, 1]) {
+    const sideLower = new THREE.Mesh(
+      roundedBox(0.14, beltY - floorY, bodyCoreSideLen, 0.05),
+      bodyMat,
+    );
+    sideLower.name = sx < 0 ? 'BodySide_Right' : 'BodySide_Left';
+    sideLower.position.set(sx * (W * 0.44), floorY + (beltY - floorY) * 0.5, 0);
+    sideLower.castShadow = true;
+    chassisGroup.add(sideLower);
+
     const sideSkirt = new THREE.Mesh(
-      roundedBox(0.15, 0.14, skirtLen, 0.04),
+      roundedBox(0.15, 0.12, bodyCoreSideLen * 1.04, 0.035),
       trimMat,
     );
     sideSkirt.name = sx < 0 ? 'SideSkirt_Right' : 'SideSkirt_Left';
-    sideSkirt.position.set(sx * (W * 0.48), floorY + 0.05, 0);
+    sideSkirt.position.set(sx * (W * 0.46), floorY + 0.05, 0);
     sideSkirt.castShadow = true;
     chassisGroup.add(sideSkirt);
   }
 
   // Smooth Curved Wheel Arch Fenders (front + rear)
-  const flareW = bp.vehicleSpec.hasWidebody ? 0.22 : 0.14;
+  const flareW = bp.vehicleSpec.hasWidebody ? 0.24 : 0.17;
   const archProfile: [number, number][] = [
-    [-wheelRadius * 1.15, 0.02],
-    [-wheelRadius * 1.05, wheelRadius * 0.95],
+    [-wheelRadius * 1.18, 0.01],
+    [-wheelRadius * 1.06, wheelRadius * 0.96],
     [-wheelRadius * 0.45, wheelRadius * 1.24],
     [wheelRadius * 0.45, wheelRadius * 1.24],
-    [wheelRadius * 1.05, wheelRadius * 0.95],
-    [wheelRadius * 1.15, 0.02],
-    [wheelRadius * 0.96, 0.02],
+    [wheelRadius * 1.06, wheelRadius * 0.96],
+    [wheelRadius * 1.18, 0.01],
+    [wheelRadius * 0.96, 0.01],
     [wheelRadius * 0.86, wheelRadius * 0.72],
     [wheelRadius * 0.4, wheelRadius * 1.04],
     [-wheelRadius * 0.4, wheelRadius * 1.04],
     [-wheelRadius * 0.86, wheelRadius * 0.72],
-    [-wheelRadius * 0.96, 0.02],
+    [-wheelRadius * 0.96, 0.01],
   ];
 
   for (const az of [frontAxleZ, rearAxleZ]) {
     for (const sx of [-1, 1]) {
       const archMesh = new THREE.Mesh(
-        createExtrudedProfile(archProfile, flareW, 0.025),
+        createExtrudedProfile(archProfile, flareW, 0.03),
         bodyMat,
       );
       archMesh.name = `FenderArch_${az > 0 ? 'Front' : 'Rear'}_${sx > 0 ? 'L' : 'R'}`;
-      archMesh.position.set(sx * (W * 0.46), wheelRadius * 0.78, az);
+      archMesh.position.set(sx * (W * 0.45), wheelRadius * 0.76, az);
       archMesh.castShadow = true;
       chassisGroup.add(archMesh);
     }
   }
 
-  // Sculpted Front & Rear Quarters / Bumpers
-  const frontZ = L * 0.465;
+  // Sculpted Front Bumper Fascia + Splitter + Recessed Grille + Multi-Element LED Headlights
   const frontBumper = new THREE.Mesh(
-    roundedBox(W * 0.94, beltY - floorY, 0.36, 0.09),
+    roundedBox(W * 0.92, (hoodFrontY - floorY) * 0.85, 0.28, 0.08),
     bodyMat,
   );
   frontBumper.name = 'FrontBumper';
-  frontBumper.position.set(0, floorY + (beltY - floorY) * 0.5, frontZ);
+  frontBumper.position.set(0, floorY + (hoodFrontY - floorY) * 0.46, frontZ + 0.03);
   frontBumper.castShadow = true;
   chassisGroup.add(frontBumper);
 
   const frontSplitter = new THREE.Mesh(
-    roundedBox(W * 1.01, 0.055, 0.34, 0.02),
+    roundedBox(W * 0.96, 0.055, 0.3, 0.02),
     trimMat,
   );
   frontSplitter.name = 'FrontAeroSplitter';
-  frontSplitter.position.set(0, floorY + 0.01, frontZ + 0.1);
+  frontSplitter.position.set(0, floorY + 0.02, frontZ + 0.09);
   chassisGroup.add(frontSplitter);
 
-  // Recessed Grille & Vertical / Mesh Slats
-  const grilleW = W * 0.48;
-  const grilleH = (beltY - floorY) * 0.56;
+  const grilleW = W * 0.46;
+  const grilleH = Math.max(0.24, (hoodFrontY - floorY) * 0.52);
   const grilleBack = new THREE.Mesh(
-    roundedBox(grilleW, grilleH, 0.08, 0.025),
-    trimMat,
+    roundedBox(grilleW, grilleH, 0.09, 0.03),
+    blackGlossMat,
   );
   grilleBack.name = 'FrontGrille';
-  grilleBack.position.set(0, floorY + grilleH * 0.66, frontZ + 0.16);
+  grilleBack.position.set(0, floorY + grilleH * 0.72, frontZ + 0.14);
   chassisGroup.add(grilleBack);
 
   const slatCount = bp.vehicleSpec.grilleStyle === 'panamericana' ? 11 : 6;
   for (let i = 0; i < slatCount; i += 1) {
     const offset = (i / (slatCount - 1) - 0.5) * (grilleW * 0.86);
     const slat = new THREE.Mesh(
-      roundedBox(0.02, grilleH * 0.84, 0.035, 0.006),
+      roundedBox(0.018, grilleH * 0.84, 0.03, 0.006),
       rimMat,
     );
-    slat.position.set(offset, grilleBack.position.y, frontZ + 0.19);
+    slat.position.set(offset, grilleBack.position.y, frontZ + 0.18);
     chassisGroup.add(slat);
   }
 
-  // Sleek Headlight Housings + Crisp DRL Blades
   for (const sx of [-1, 1]) {
     const intake = new THREE.Mesh(
-      roundedBox(W * 0.19, grilleH * 0.68, 0.07, 0.02),
-      trimMat,
+      roundedBox(W * 0.19, grilleH * 0.6, 0.07, 0.025),
+      blackGlossMat,
     );
-    intake.position.set(sx * (W * 0.35), floorY + grilleH * 0.52, frontZ + 0.15);
+    intake.position.set(sx * (W * 0.34), floorY + grilleH * 0.5, frontZ + 0.13);
     chassisGroup.add(intake);
 
     const hlPod = new THREE.Mesh(
-      roundedBox(W * 0.22, 0.11, 0.14, 0.035),
-      dashMat,
+      roundedBox(W * 0.22, 0.11, 0.16, 0.035),
+      blackGlossMat,
     );
     hlPod.name = sx < 0 ? 'Headlight_R' : 'Headlight_L';
-    hlPod.position.set(sx * (W * 0.34), beltY - 0.09, frontZ + 0.13);
-    hlPod.rotation.y = sx * -0.18;
+    hlPod.position.set(sx * (W * 0.34), hoodFrontY - 0.08, frontZ + 0.1);
+    hlPod.rotation.y = sx * -0.16;
     chassisGroup.add(hlPod);
 
+    // Twin crystal projector lenses inside headlight pod
+    for (const px of [-0.04, 0.04]) {
+      const lens = new THREE.Mesh(
+        new THREE.CylinderGeometry(0.028, 0.028, 0.03, 14),
+        headlampWhiteMat,
+      );
+      lens.rotation.x = Math.PI / 2;
+      lens.position.set(sx * (W * 0.34) + px, hoodFrontY - 0.075, frontZ + 0.17);
+      chassisGroup.add(lens);
+    }
+
+    // Crisp DRL brow
     const drl = new THREE.Mesh(
-      roundedBox(W * 0.19, 0.03, 0.04, 0.01),
+      roundedBox(W * 0.2, 0.022, 0.035, 0.008),
       accentMat,
     );
-    drl.position.set(sx * (W * 0.34), beltY - 0.06, frontZ + 0.19);
-    drl.rotation.y = sx * -0.18;
-    drl.rotation.z = sx * -0.1;
+    drl.position.set(sx * (W * 0.34), hoodFrontY - 0.045, frontZ + 0.175);
+    drl.rotation.y = sx * -0.16;
+    drl.rotation.z = sx * -0.08;
     chassisGroup.add(drl);
   }
 
-  // Sculpted Rear Bumper + Diffuser + Quad Exhausts
-  const rearZ = -L * 0.465;
+  // Sculpted Rear Bumper + Diffuser + Full-Width Tail Light Clusters + Quad Exhausts
   const rearBumper = new THREE.Mesh(
-    roundedBox(W * 0.94, (beltY - floorY) * 0.82, 0.34, 0.09),
+    roundedBox(W * 0.92, (beltY - floorY) * 0.78, 0.28, 0.08),
     bodyMat,
   );
   rearBumper.name = 'RearBumper';
-  rearBumper.position.set(0, floorY + (beltY - floorY) * 0.41, rearZ);
+  rearBumper.position.set(0, floorY + (beltY - floorY) * 0.4, rearZ - 0.02);
   rearBumper.castShadow = true;
   chassisGroup.add(rearBumper);
 
   const diffuser = new THREE.Mesh(
-    roundedBox(W * 0.86, 0.15, 0.22, 0.03),
+    roundedBox(W * 0.86, 0.15, 0.2, 0.03),
     trimMat,
   );
   diffuser.name = 'RearDiffuser';
-  diffuser.position.set(0, floorY + 0.06, rearZ - 0.11);
+  diffuser.position.set(0, floorY + 0.07, rearZ - 0.11);
   chassisGroup.add(diffuser);
+
+  const tailHousing = new THREE.Mesh(
+    roundedBox(W * 0.84, 0.11, 0.06, 0.025),
+    blackGlossMat,
+  );
+  tailHousing.name = 'RearTailHousing';
+  tailHousing.position.set(0, beltY - 0.04, rearZ - 0.13);
+  chassisGroup.add(tailHousing);
+
+  const tailLightStrip = new THREE.Mesh(
+    roundedBox(W * 0.8, 0.055, 0.035, 0.012),
+    tailGlassMat,
+  );
+  tailLightStrip.name = 'RearTailLightBar';
+  tailLightStrip.position.set(0, beltY - 0.04, rearZ - 0.15);
+  chassisGroup.add(tailLightStrip);
 
   const pipeOffsets =
     bp.vehicleSpec.exhaustStyle === 'center_f1'
       ? [-0.09, 0.09]
-      : [-W * 0.36, -W * 0.28, W * 0.28, W * 0.36];
+      : [-W * 0.34, -W * 0.26, W * 0.26, W * 0.34];
   pipeOffsets.forEach((px, idx) => {
     const tip = new THREE.Mesh(
-      new THREE.CylinderGeometry(0.048, 0.048, 0.16, 16),
+      new THREE.CylinderGeometry(0.048, 0.048, 0.15, 16),
       rimMat,
     );
     tip.name = `ExhaustTip_${idx + 1}`;
@@ -549,60 +653,48 @@ function buildCarRig(bp: ForgeBlueprint): RiggedForgeResult {
     chassisGroup.add(tip);
   });
 
-  // Greenhouse Roof + Windshield + Pillars
-  const windshieldBaseZ = frontAxleZ - 0.26;
-  const windshieldTopZ = windshieldBaseZ - (isSuv ? 0.62 : 0.78);
-  const rearRoofZ = isSuv ? rearAxleZ - 0.14 : rearAxleZ + 0.14;
-  const roofW = W * 0.76;
-
-  const roofPanel = new THREE.Mesh(
-    roundedBox(roofW, 0.08, Math.max(1.2, windshieldTopZ - rearRoofZ), 0.035),
-    bp.vehicleSpec.hasSunroof ? trimMat : bodyMat,
-  );
-  roofPanel.name = 'RoofPanel';
-  roofPanel.position.set(0, roofY, (windshieldTopZ + rearRoofZ) * 0.5);
-  roofPanel.castShadow = true;
-  chassisGroup.add(roofPanel);
-
+  // Flush Curved Greenhouse Glass (Front Windshield, Rear Glass, Side Windows) on top of Solid Shell
+  const cabinRoofW = W * 0.68;
   const wsLen = Math.hypot(windshieldBaseZ - windshieldTopZ, roofY - beltY);
   const wsPitch = Math.atan2(windshieldBaseZ - windshieldTopZ, roofY - beltY);
   const windshield = new THREE.Mesh(
-    roundedBox(roofW * 0.94, wsLen, 0.035, 0.01),
+    roundedBox(cabinRoofW * 0.94, wsLen * 0.9, 0.03, 0.01),
     glassMat,
   );
   windshield.name = 'Windshield';
-  windshield.position.set(0, (beltY + roofY) * 0.5, (windshieldBaseZ + windshieldTopZ) * 0.5);
+  windshield.position.set(0, (beltY + roofY) * 0.5 + 0.01, (windshieldBaseZ + windshieldTopZ) * 0.5 + 0.025);
   windshield.rotation.x = -wsPitch;
   chassisGroup.add(windshield);
 
-  for (const sx of [-1, 1]) {
-    const aPillar = new THREE.Mesh(roundedBox(0.075, wsLen, 0.08, 0.02), trimMat);
-    aPillar.position.set(sx * (roofW * 0.5 - 0.03), (beltY + roofY) * 0.5, (windshieldBaseZ + windshieldTopZ) * 0.5);
-    aPillar.rotation.x = -wsPitch;
-    chassisGroup.add(aPillar);
+  const rearGlassLen = Math.hypot(rearRoofZ - (rearZ + 0.12), roofY - beltY);
+  const rearGlassPitch = Math.atan2(rearRoofZ - (rearZ + 0.12), roofY - beltY);
+  const rearGlass = new THREE.Mesh(
+    roundedBox(cabinRoofW * 0.9, rearGlassLen * 0.85, 0.03, 0.01),
+    glassMat,
+  );
+  rearGlass.name = 'RearWindow';
+  rearGlass.position.set(0, (beltY + roofY) * 0.5 + 0.02, (rearRoofZ + rearZ + 0.12) * 0.5 - 0.025);
+  rearGlass.rotation.x = rearGlassPitch;
+  chassisGroup.add(rearGlass);
 
-    const cLen = Math.hypot(rearRoofZ - (rearZ + 0.18), roofY - beltY);
-    const cPitch = Math.atan2(rearRoofZ - (rearZ + 0.18), roofY - beltY);
-    const cPillar = new THREE.Mesh(roundedBox(0.11, cLen, 0.13, 0.03), bodyMat);
-    cPillar.position.set(sx * (roofW * 0.5), (beltY + roofY) * 0.5, (rearRoofZ + rearZ + 0.18) * 0.5);
-    cPillar.rotation.x = cPitch;
-    chassisGroup.add(cPillar);
+  if (bp.vehicleSpec.hasSunroof) {
+    const sunroof = new THREE.Mesh(
+      roundedBox(cabinRoofW * 0.72, 0.03, Math.max(0.7, (windshieldTopZ - rearRoofZ) * 0.65), 0.015),
+      blackGlossMat,
+    );
+    sunroof.name = 'PanoramicSunroof';
+    sunroof.position.set(0, roofY + 0.005, (windshieldTopZ + rearRoofZ) * 0.5);
+    chassisGroup.add(sunroof);
   }
 
   if (bp.vehicleSpec.spoilerStyle !== 'none') {
-    const wingY = bp.vehicleSpec.spoilerStyle === 'roof_wing' ? roofY + 0.07 : beltY + 0.32;
-    const wingZ = bp.vehicleSpec.spoilerStyle === 'roof_wing' ? rearRoofZ - 0.14 : rearZ + 0.06;
-    const wingBlade = new THREE.Mesh(roundedBox(W * 0.86, 0.045, 0.25, 0.018), trimMat);
+    const wingY = bp.vehicleSpec.spoilerStyle === 'roof_wing' ? roofY + 0.05 : beltY + 0.24;
+    const wingZ = bp.vehicleSpec.spoilerStyle === 'roof_wing' ? rearRoofZ - 0.1 : rearZ + 0.04;
+    const wingBlade = new THREE.Mesh(roundedBox(W * 0.84, 0.04, 0.22, 0.018), trimMat);
     wingBlade.name = 'RearSpoilerWing';
     wingBlade.position.set(0, wingY, wingZ);
     wingBlade.rotation.x = 0.12;
     chassisGroup.add(wingBlade);
-
-    for (const sx of [-0.3, 0.3]) {
-      const pylon = new THREE.Mesh(roundedBox(0.045, 0.22, 0.14, 0.015), trimMat);
-      pylon.position.set(sx * W, wingY - 0.11, wingZ + 0.04);
-      chassisGroup.add(pylon);
-    }
   }
 
   root.add(chassisGroup);

@@ -13,6 +13,7 @@ import {
   X,
 } from 'lucide-react';
 import { ForgeBlueprint } from '../types/forge';
+import { generateRealMeshFromPhotoBrowser } from '../three/photoMeshClient';
 
 const FORGE_IMAGE_INPUT_ID = 'cutter-ai-forge-image-input';
 
@@ -35,6 +36,7 @@ interface CutterAiForgePanelProps {
     fileName: string,
     buffer: ArrayBuffer,
     animeStyle: boolean,
+    photoOptions?: { photoPreviewUrl?: string; blueprint?: ForgeBlueprint | null },
   ) => Promise<void>;
   onSwitchTab: (tab: 'preview' | 'cut') => void;
   onDownloadActiveGlb: () => Promise<void>;
@@ -43,7 +45,7 @@ interface CutterAiForgePanelProps {
 
 async function resizeImageToBase64(
   file: File,
-): Promise<{ mimeType: string; data: string; previewUrl: string }> {
+): Promise<{ mimeType: string; data: string; previewUrl: string; resizedFile: File }> {
   const url = URL.createObjectURL(file);
   try {
     const img = await new Promise<HTMLImageElement>((resolve, reject) => {
@@ -62,9 +64,13 @@ async function resizeImageToBase64(
     const ctx = canvas.getContext('2d');
     if (!ctx) throw new Error('Canvas 2D unavailable.');
     ctx.drawImage(img, 0, 0, w, h);
-    const previewUrl = canvas.toDataURL('image/jpeg', 0.88);
+    const previewUrl = canvas.toDataURL('image/jpeg', 0.9);
     const data = previewUrl.replace(/^data:image\/\w+;base64,/, '');
-    return { mimeType: 'image/jpeg', data, previewUrl };
+    const blob = await new Promise<Blob>((res, rej) =>
+      canvas.toBlob((b) => (b ? res(b) : rej(new Error('Canvas encode failed'))), 'image/jpeg', 0.9),
+    );
+    const resizedFile = new File([blob], 'reference.jpg', { type: 'image/jpeg' });
+    return { mimeType: 'image/jpeg', data, previewUrl, resizedFile };
   } finally {
     URL.revokeObjectURL(url);
   }
@@ -77,13 +83,14 @@ export const CutterAiForgePanel: React.FC<CutterAiForgePanelProps> = ({
   onDownloadActiveGlb,
   onNotice,
 }) => {
-  const [engineChoice, setEngineChoice] = useState<'rigged' | 'online_mesh'>('rigged');
+  const [engineChoice, setEngineChoice] = useState<'rigged' | 'online_mesh'>('online_mesh');
   const [animeLook, setAnimeLook] = useState(false);
   const [prompt, setPrompt] = useState('');
   const [attachedImg, setAttachedImg] = useState<{
     mimeType: string;
     data: string;
     previewUrl: string;
+    resizedFile: File;
   } | null>(null);
   const [activeBlueprint, setActiveBlueprint] = useState<ForgeBlueprint | null>(null);
   const [pipelineStage, setPipelineStage] = useState<string | null>(null);
@@ -110,6 +117,7 @@ export const CutterAiForgePanel: React.FC<CutterAiForgePanelProps> = ({
     try {
       const resized = await resizeImageToBase64(file);
       setAttachedImg(resized);
+      setEngineChoice('online_mesh');
     } catch (err) {
       onNotice(err instanceof Error ? err.message : 'Could not read image.');
     }
@@ -171,7 +179,47 @@ export const CutterAiForgePanel: React.FC<CutterAiForgePanelProps> = ({
       const bp = bpData.blueprint;
 
       if (engineChoice === 'online_mesh' && attachedImg) {
-        setPipelineStage('Generating photo mesh via Hugging Face 3D…');
+        // 1. Run browser-direct free neural 3D pipeline (uses per-user browser IP quota + avoids serverless timeouts)
+        const directMesh = await generateRealMeshFromPhotoBrowser(
+          attachedImg.resizedFile,
+          bp.hfPrompt || userText,
+          (stage) => setPipelineStage(stage),
+        );
+
+        if (directMesh) {
+          setPipelineStage(
+            directMesh.hasEmbeddedTexture
+              ? 'Loading full textured .GLB into 3D Preview…'
+              : 'Applying real photo textures & PBR lighting onto 3D mesh…',
+          );
+          await onLoadedRemoteGlb(
+            `${bp.title || directMesh.fileName}.glb`,
+            directMesh.buffer,
+            animeLook,
+            directMesh.hasEmbeddedTexture
+              ? undefined
+              : { photoPreviewUrl: attachedImg.previewUrl, blueprint: bp },
+          );
+          setActiveBlueprint(null);
+          setAttachedImg(null);
+          setPrompt('');
+          setLogs((prev) => [
+            ...prev,
+            {
+              id: `a-${Date.now()}`,
+              role: 'assistant',
+              title: `${bp.title} (${directMesh.sourceSpace})`,
+              builtModel: true,
+              text: directMesh.hasEmbeddedTexture
+                ? 'Generated photorealistic textured 3D .GLB directly from your photo. Tap Preview 3D, Cut/Compress, or Download .GLB below.'
+                : 'Generated high-detail 3D .GLB matching your photo geometry and projected your photo colors onto the surface. Tap Preview 3D, Cut/Paint, or Download .GLB below.',
+            },
+          ]);
+          return;
+        }
+
+        // 2. Server-side multi-space fallback
+        setPipelineStage('Trying server 3D mesh generator fallback…');
         const meshRes = await fetch('/api/cutter/photo-to-mesh', {
           method: 'POST',
           credentials: 'include',
@@ -185,6 +233,8 @@ export const CutterAiForgePanel: React.FC<CutterAiForgePanelProps> = ({
         const meshData = (await meshRes.json()) as {
           ok?: boolean;
           busy?: boolean;
+          sourceSpace?: string;
+          hasEmbeddedTexture?: boolean;
           base64Glb?: string;
           filename?: string;
           error?: string;
@@ -200,6 +250,9 @@ export const CutterAiForgePanel: React.FC<CutterAiForgePanelProps> = ({
             meshData.filename || `${bp.title}.glb`,
             bytes.buffer,
             animeLook,
+            meshData.hasEmbeddedTexture
+              ? undefined
+              : { photoPreviewUrl: attachedImg.previewUrl, blueprint: bp },
           );
           setActiveBlueprint(null);
           setAttachedImg(null);
@@ -209,9 +262,9 @@ export const CutterAiForgePanel: React.FC<CutterAiForgePanelProps> = ({
             {
               id: `a-${Date.now()}`,
               role: 'assistant',
-              title: bp.title,
+              title: `${bp.title} (${meshData.sourceSpace || 'Photo Mesh'})`,
               builtModel: true,
-              text: 'Generated textured 3D mesh from your photo. Tap Preview 3D, Cut/Compress, or Download .GLB below.',
+              text: 'Generated real 3D .GLB from your photo. Tap Preview 3D, Cut/Compress, or Download .GLB below.',
             },
           ]);
           return;
@@ -224,7 +277,7 @@ export const CutterAiForgePanel: React.FC<CutterAiForgePanelProps> = ({
             role: 'assistant',
             text:
               meshData.error ||
-              'Public photo mesh queue is busy — building your complete 3D model directly instead.',
+              'Free Hugging Face 3D GPUs are currently busy — built your sculpted Gemini 3D model directly with photo colors.',
           },
         ]);
       }
@@ -292,25 +345,27 @@ export const CutterAiForgePanel: React.FC<CutterAiForgePanelProps> = ({
           <div className="flex items-center gap-0.5 bg-[#070b11] p-0.5 rounded-lg border border-white/10">
             <button
               type="button"
-              onClick={() => setEngineChoice('rigged')}
-              className={`px-2 py-0.5 rounded text-[10px] font-bold cursor-pointer ${
-                engineChoice === 'rigged'
-                  ? 'bg-amber-500 text-slate-950'
-                  : 'text-slate-300 hover:text-white'
-              }`}
-            >
-              AI 3D
-            </button>
-            <button
-              type="button"
               onClick={() => setEngineChoice('online_mesh')}
               className={`px-2 py-0.5 rounded text-[10px] font-bold cursor-pointer ${
                 engineChoice === 'online_mesh'
                   ? 'bg-cyan-500 text-slate-950'
                   : 'text-slate-300 hover:text-white'
               }`}
+              title="Real Photo-to-3D neural .GLB generator (TRELLIS / TripoSG / Hunyuan3D)"
             >
-              HF Mesh
+              Photo → 3D
+            </button>
+            <button
+              type="button"
+              onClick={() => setEngineChoice('rigged')}
+              className={`px-2 py-0.5 rounded text-[10px] font-bold cursor-pointer ${
+                engineChoice === 'rigged'
+                  ? 'bg-amber-500 text-slate-950'
+                  : 'text-slate-300 hover:text-white'
+              }`}
+              title="Rigged CAD 3D model with moving doors, wheels & parts"
+            >
+              Rigged CAD
             </button>
           </div>
 

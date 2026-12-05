@@ -47,8 +47,12 @@ export function validateSafeGlbProxyUrl(rawUrl: string): URL | null {
     const parsed = new URL(rawUrl);
     if (parsed.protocol !== 'https:') return null;
     if (isPrivateOrLocalHostname(parsed.hostname)) return null;
-    if (!GLB_ALLOWED_HOSTS.has(parsed.hostname.toLowerCase())) return null;
-    return parsed;
+    const host = parsed.hostname.toLowerCase();
+    if (GLB_ALLOWED_HOSTS.has(host)) return parsed;
+    if (HF_ALLOWED_HOST_SUFFIXES.some((s) => host === s || host.endsWith(s))) {
+      return parsed;
+    }
+    return null;
   } catch {
     return null;
   }
@@ -385,15 +389,19 @@ export async function handleForgeBlueprintRequest(body: unknown): Promise<{
 
   const systemInstruction = [
     'You are the Universal 3D Reconstruction & CAD Blueprint Architect.',
-    'Carefully inspect the uploaded photo (and/or user prompt) and build a mature, realistic, accurately proportioned 3D reconstruction:',
+    'Carefully inspect the uploaded photo (and/or user prompt) and sample REAL-LIFE EXACT HEX COLORS directly from the photo pixels:',
+    '- primaryBody: exact real-life paint/surface hex of the main object (never bright neon cartoon colors unless visible in photo!).',
+    '- secondaryTrim: exact grille, bumper trim, window surround, or dark structural accent hex.',
+    '- accentGlow: exact headlight/LED accent hex (e.g. crisp ice white #f8fafc or warm amber #fef3c7 for car headlights, NOT cyan/neon unless visible).',
+    '- caliper: exact brake caliper or secondary metallic highlight hex.',
+    '- rimMetal: exact alloy rim/chrome metal hex (#d4d4d8 for silver, #27272a for gloss black, #cbd5e1 for brushed aluminum).',
     '- NEVER turn non-car objects into cars! Classify accurately:',
-    '  1. "car" | "suv" | "coupe" | "truck": for automobiles/SUVs/trucks -> populate vehicleSpec, colors, dimensions (complete the unseen rear, diffuser, exhausts, interior seats/dash/steering, engine bay & fans).',
+    '  1. "car" | "suv" | "coupe" | "truck": for automobiles/SUVs/trucks -> populate vehicleSpec, real sampled colors, dimensions (complete unseen rear, full-width taillight bar, quad exhausts, interior seats/dash/steering, engine bay & fans).',
     '  2. "house" | "building": for homes, villas, buildings -> populate houseSpec, colors, dimensions (complete full rooms, furniture, doors, garage, roof).',
-    '  3. "human": for people, characters, soldiers, avatars, athletes, superheroes -> populate humanSpec (exact skinTone, outfitStyle, hairStyle, hairColor, shirtColor, pantsColor, shoesColor, jacket/glasses/backpack).',
-    '  4. "custom": for ANY OTHER OBJECT (motorbike, sneaker, drone, helicopter, jet, wristwatch, armchair, sofa, table, weapon/sword, guitar, robot, bottle, trophy, camera, bag, lamp, tree, creature, etc.) -> construct 14 to 40 precise hierarchical 3D parts inside `customParts[]` so the assembled 3D shape matches the exact object silhouette, curves (using `extrude` with `profile2d` or `lathe`/tapered `cylinder`/`capsule`/`rounded_box`/`torus`), exact sampled colors, metalness/roughness, and animated motion (`spin_x`/`spin_y`/`spin_z`/`swing_door`/`swing_lid`).',
-    '- Also for ANY model (`car`/`house`/`human`), you may include extra `customParts[]` attachments (roof racks, luggage, furniture, held accessories) if the user asked for extra custom parts.',
-    '- Coordinates for `customParts[]`: Y is UP, ground floor is Y = 0 (all parts must sit cleanly on or above Y = 0), Z is forward (+Z front, -Z rear), X is left/right. `scale` is full dimensions `[widthX, heightY, depthZ]` in meters.',
-    '- Keep styling mature and true-to-life unless the user asks for stylized/anime.',
+    '  3. "human": for people, characters, soldiers, avatars, athletes -> populate humanSpec (exact skinTone, outfitStyle, hairStyle, hairColor, shirtColor, pantsColor, shoesColor, jacket/glasses/backpack).',
+    '  4. "custom": for ANY OTHER OBJECT (motorbike, sneaker, drone, helicopter, jet, wristwatch, armchair, sofa, table, weapon/sword, guitar, robot, bottle, trophy, camera, bag, lamp, tree, creature, etc.) -> construct 14 to 40 precise hierarchical 3D parts inside `customParts[]` so the assembled 3D shape matches the exact object silhouette, curves (using `extrude` with `profile2d` or `lathe`/tapered `cylinder`/`capsule`/`rounded_box`/`torus`), exact sampled colors, metalness/roughness, and animated motion.',
+    '- Coordinates for `customParts[]`: Y is UP, ground floor is Y = 0, Z is forward (+Z front, -Z rear), X is left/right. `scale` is full dimensions `[widthX, heightY, depthZ]` in meters.',
+    '- Keep styling mature, grounded, and photorealistic unless the user explicitly asks for cartoon/anime.',
     '- Output strictly JSON matching the schema.',
   ].join('\n');
 
@@ -589,75 +597,113 @@ export async function handlePhotoToMeshRequest(body: unknown): Promise<{
   }
 
   const mimeType = req.image.mimeType || 'image/jpeg';
-  const imgBlob = new Blob([imgBuf], { type: mimeType });
+  const ext = mimeType.includes('png') ? 'png' : 'jpg';
+  const imgFile = new File([imgBuf], `photo.${ext}`, { type: mimeType });
   const hfToken = process.env.HF_TOKEN?.trim();
+  const tokenOpt =
+    hfToken && hfToken.startsWith('hf_')
+      ? { token: hfToken as `hf_${string}` }
+      : undefined;
 
-  try {
-    const client = await Promise.race([
-      Client.connect(
-        'Tencent/Hunyuan3D-2',
-        hfToken && hfToken.startsWith('hf_')
-          ? { token: hfToken as `hf_${string}` }
-          : undefined,
-      ),
-      new Promise<never>((_, rej) =>
-        setTimeout(() => rej(new Error('Public 3D queue connection timed out.')), 9000),
-      ),
-    ]);
-
-    const endpoint = req.textured ? '/generation_all' : '/shape_generation';
-    const result = await Promise.race([
-      client.predict(endpoint, {
-        caption: String(req.caption ?? '').slice(0, 200),
-        image: imgBlob,
-        steps: 18,
-        guidance_scale: 5.5,
-        seed: Math.floor(Math.random() * 10000),
-        octree_resolution: 200,
-        check_box_rembg: true,
-        num_chunks: 8000,
-        randomize_seed: true,
-      }),
-      new Promise<never>((_, rej) =>
-        setTimeout(
-          () => rej(new Error('Free public 3D GPU queue is currently busy.')),
-          19000,
-        ),
-      ),
-    ]);
-
+  const extractUrl = (result: unknown): string | null => {
     const dataArr = Array.isArray((result as { data?: unknown[] }).data)
       ? (result as { data: unknown[] }).data
       : [];
-
-    let remoteUrl: string | null = null;
     for (const item of dataArr) {
-      if (typeof item === 'string' && item.startsWith('https://')) {
-        remoteUrl = item;
-        break;
-      }
+      if (typeof item === 'string' && item.startsWith('https://')) return item;
       if (item && typeof item === 'object') {
-        const obj = item as { url?: string; path?: string; value?: { url?: string } };
+        const obj = item as { url?: string; value?: { url?: string } };
         const candidate = obj.url || obj.value?.url;
         if (typeof candidate === 'string' && candidate.startsWith('https://')) {
-          remoteUrl = candidate;
-          break;
+          return candidate;
         }
       }
     }
+    return null;
+  };
 
-    if (!remoteUrl) {
-      return {
-        status: 200,
-        payload: {
-          ok: false,
-          busy: true,
-          error:
-            'Public Hugging Face 3D generator did not return a mesh file (free daily GPU queue may be full). Building your Gemini 3D model directly instead!',
-        },
-      };
+  let remoteUrl: string | null = null;
+  let sourceSpace = 'Tencent/Hunyuan3D-2';
+  let hasEmbeddedTexture = false;
+  let lastError = 'Public 3D queue busy';
+
+  // 1. Try TRELLIS (full PBR textured GLB)
+  try {
+    const cTrellis = await Promise.race([
+      Client.connect('trellis-community/TRELLIS', tokenOpt),
+      new Promise<never>((_, rej) => setTimeout(() => rej(new Error('TRELLIS connect timeout')), 6000)),
+    ]);
+    await cTrellis.predict('/start_session', {});
+    await cTrellis.predict('/preprocess_image', { image: imgFile });
+    const res = await Promise.race([
+      cTrellis.predict('/generate_and_extract_glb', {
+        image: imgFile,
+        multiimages: [],
+        seed: Math.floor(Math.random() * 10000),
+        ss_guidance_strength: 7.5,
+        ss_sampling_steps: 12,
+        slat_guidance_strength: 3,
+        slat_sampling_steps: 12,
+        multiimage_algo: 'stochastic',
+        mesh_simplify: 0.94,
+        texture_size: 1024,
+      }),
+      new Promise<never>((_, rej) => setTimeout(() => rej(new Error('TRELLIS timeout')), 18000)),
+    ]);
+    const url = extractUrl(res);
+    if (url && /\.glb/i.test(url)) {
+      remoteUrl = url;
+      sourceSpace = 'trellis-community/TRELLIS';
+      hasEmbeddedTexture = true;
     }
+  } catch (err) {
+    lastError = err instanceof Error ? err.message : String(err ?? 'TRELLIS busy');
+  }
 
+  // 2. Try Tencent/Hunyuan3D-2 /shape_generation (reliable ~6s sculpted .GLB mesh)
+  if (!remoteUrl) {
+    try {
+      const client = await Promise.race([
+        Client.connect('Tencent/Hunyuan3D-2', tokenOpt),
+        new Promise<never>((_, rej) => setTimeout(() => rej(new Error('Hunyuan connect timeout')), 7000)),
+      ]);
+      const res = await Promise.race([
+        client.predict('/shape_generation', {
+          caption: String(req.caption ?? '').slice(0, 200),
+          image: imgFile,
+          steps: 14,
+          guidance_scale: 5.5,
+          seed: Math.floor(Math.random() * 10000),
+          octree_resolution: 192,
+          check_box_rembg: true,
+          num_chunks: 8000,
+          randomize_seed: true,
+        }),
+        new Promise<never>((_, rej) => setTimeout(() => rej(new Error('Hunyuan timeout')), 19000)),
+      ]);
+      const url = extractUrl(res);
+      if (url) {
+        remoteUrl = url;
+        sourceSpace = 'Tencent/Hunyuan3D-2';
+        hasEmbeddedTexture = false;
+      }
+    } catch (err) {
+      lastError = err instanceof Error ? err.message : String(err ?? 'Hunyuan busy');
+    }
+  }
+
+  if (!remoteUrl) {
+    return {
+      status: 200,
+      payload: {
+        ok: false,
+        busy: true,
+        error: `Free online 3D queue notice: ${lastError}. Building high-detail 3D model directly.`,
+      },
+    };
+  }
+
+  try {
     const safeUrl = validateSafeHfDownloadUrl(remoteUrl);
     if (!safeUrl) {
       return {
@@ -687,7 +733,8 @@ export async function handlePhotoToMeshRequest(body: unknown): Promise<{
       status: 200,
       payload: {
         ok: true,
-        sourceSpace: 'Tencent/Hunyuan3D-2',
+        sourceSpace,
+        hasEmbeddedTexture,
         filename: `hf-mesh-${Date.now().toString(36)}.glb`,
         base64Glb: Buffer.from(meshArrayBuf).toString('base64'),
       },
@@ -699,7 +746,7 @@ export async function handlePhotoToMeshRequest(body: unknown): Promise<{
       payload: {
         ok: false,
         busy: true,
-        error: `Free online 3D GPU queue notice: ${rawMsg}. Using Gemini 3D Reconstruction instead.`,
+        error: `Free online 3D GPU queue notice: ${rawMsg}.`,
       },
     };
   }
