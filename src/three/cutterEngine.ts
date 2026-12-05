@@ -17,6 +17,12 @@ import {
   exportSceneGroupToBlob,
   isFullCropBounds,
 } from './meshCutter';
+import {
+  applyAnimeLook,
+  rebuildAnimeOutlineForMesh,
+  stripAnimeOutlines,
+} from './animeShader';
+import { RiggedForgeResult } from './riggedForgeBuilder';
 
 export const MAX_CUTTER_FILES = 20;
 
@@ -47,6 +53,13 @@ export interface CutterFileSummary {
   canReset: boolean;
   hasHiddenParts: boolean;
   isCropped: boolean;
+  animeStyle: boolean;
+  hasRigControls: boolean;
+  spinActive: boolean;
+  doorsOpen: boolean;
+  bonnetOpen: boolean;
+  bootOpen: boolean;
+  clipCount: number;
 }
 
 export interface CutterCallbacks {
@@ -72,6 +85,18 @@ interface UndoEntry {
   hiddenPartIds: string[];
 }
 
+interface RigRuntimePivots {
+  wheels: THREE.Object3D[];
+  fans: THREE.Object3D[];
+  leftDoors: THREE.Object3D[];
+  rightDoors: THREE.Object3D[];
+  bonnet: THREE.Object3D | null;
+  boot: THREE.Object3D | null;
+  doorBlend: number;
+  bonnetBlend: number;
+  bootBlend: number;
+}
+
 interface CutterFileRecord {
   id: string;
   fileNumber: number;
@@ -86,6 +111,15 @@ interface CutterFileRecord {
   cropBounds: CropBounds;
   hiddenPartIds: Set<string>;
   undoStack: UndoEntry[];
+  animeStyle: boolean;
+  animations: THREE.AnimationClip[];
+  mixer: THREE.AnimationMixer | null;
+  rig: RigRuntimePivots;
+  spinActive: boolean;
+  doorsOpen: boolean;
+  bonnetOpen: boolean;
+  bootOpen: boolean;
+  hasRigControls: boolean;
 }
 
 const _tmpBox = new THREE.Box3();
@@ -141,7 +175,7 @@ function computeTightVertexBounds(root: THREE.Object3D, outBox: THREE.Box3): THR
   const v = new THREE.Vector3();
 
   root.traverse((child) => {
-    if (!child.visible || child.userData?.isCutterHelper) return;
+    if (!child.visible || child.userData?.isCutterHelper || child.userData?.isAnimeOutline) return;
     if ((child as THREE.Mesh).isMesh) {
       const mesh = child as THREE.Mesh;
       const pos = mesh.geometry?.getAttribute('position');
@@ -165,22 +199,63 @@ function computeTightVertexBounds(root: THREE.Object3D, outBox: THREE.Box3): THR
 
 function disposeThreeObject(root: THREE.Object3D): void {
   root.traverse((child) => {
-    if ((child as THREE.Mesh).isMesh) {
-      const mesh = child as THREE.Mesh;
-      mesh.geometry?.dispose();
-      const mats = Array.isArray(mesh.material) ? mesh.material : [mesh.material];
+    if ((child as THREE.Mesh).isMesh || (child as THREE.LineSegments).isLineSegments) {
+      const obj = child as THREE.Mesh;
+      obj.geometry?.dispose();
+      const mats = Array.isArray(obj.material) ? obj.material : [obj.material];
       for (const m of mats) {
         if (!m) continue;
         for (const key of Object.keys(m)) {
           const val = (m as unknown as Record<string, unknown>)[key];
           if (val && typeof val === 'object' && 'isTexture' in val) {
-            (val as THREE.Texture).dispose();
+            const tex = val as THREE.Texture;
+            if (!tex.userData?.sharedTex) {
+              tex.dispose();
+            }
           }
         }
         m.dispose();
       }
     }
   });
+}
+
+function detectRigPivots(root: THREE.Object3D): RigRuntimePivots {
+  const wheels: THREE.Object3D[] = [];
+  const fans: THREE.Object3D[] = [];
+  const leftDoors: THREE.Object3D[] = [];
+  const rightDoors: THREE.Object3D[] = [];
+  let bonnet: THREE.Object3D | null = null;
+  let boot: THREE.Object3D | null = null;
+
+  root.traverse((obj) => {
+    const n = obj.name || '';
+    if (/^Wheel_(FL|FR|RL|RR)$/i.test(n)) {
+      wheels.push(obj);
+    } else if (/^EngineFan_(L|R)$/i.test(n) || n === 'CeilingFanBlades') {
+      fans.push(obj);
+    } else if (n === 'Door_FL_Pivot' || n === 'Door_RL_Pivot' || n === 'Door_Main_Pivot') {
+      leftDoors.push(obj);
+    } else if (n === 'Door_FR_Pivot' || n === 'Door_RR_Pivot') {
+      rightDoors.push(obj);
+    } else if (n === 'BonnetPivot') {
+      bonnet = obj;
+    } else if (n === 'BootPivot') {
+      boot = obj;
+    }
+  });
+
+  return {
+    wheels,
+    fans,
+    leftDoors,
+    rightDoors,
+    bonnet,
+    boot,
+    doorBlend: 0,
+    bonnetBlend: 0,
+    bootBlend: 0,
+  };
 }
 
 export class MeshCutterEngine {
@@ -216,6 +291,7 @@ export class MeshCutterEngine {
 
   private cameraTransitioning = false;
   private rafId: number | null = null;
+  private lastTickMs = 0;
   private pointerDownPos = { x: 0, y: 0 };
   private disposed = false;
 
@@ -291,8 +367,6 @@ export class MeshCutterEngine {
       if (!this.selectedFileId) return;
       const rec = this.files.get(this.selectedFileId);
       if (!rec) return;
-      // Keep bottom from sinking far under the workbench floor unless intentionally nudged,
-      // while allowing free upward/sideways dragging to stack and join parts!
       if (this.selectionHelper) this.selectionHelper.update();
       this.emitFiles();
       this.requestRender();
@@ -403,19 +477,76 @@ export class MeshCutterEngine {
 
   private handleResize(): void {
     if (this.disposed) return;
-    const width = Math.max(this.container.clientWidth || 1, 2);
-    const height = Math.max(this.container.clientHeight || 1, 2);
+    if (this.container.clientWidth === 0 || this.container.clientHeight === 0) return;
+    const width = Math.max(this.container.clientWidth, 2);
+    const height = Math.max(this.container.clientHeight, 2);
     this.camera.aspect = width / height;
     this.camera.updateProjectionMatrix();
     this.renderer.setSize(width, height, false);
     this.requestRender();
   }
 
+  private stepAnimations(dt: number): boolean {
+    let keepTicking = false;
+    const lerpSpeed = Math.min(1, dt * 6.5);
+
+    this.files.forEach((rec) => {
+      if (!rec.visible) return;
+
+      if (rec.spinActive) {
+        if (rec.rig.wheels.length > 0 || rec.rig.fans.length > 0) {
+          keepTicking = true;
+          for (const w of rec.rig.wheels) {
+            w.rotation.x += dt * 7.5;
+          }
+          for (const f of rec.rig.fans) {
+            f.rotation.z += dt * 16;
+          }
+        }
+        if (rec.mixer) {
+          keepTicking = true;
+          rec.mixer.update(dt);
+        }
+      }
+
+      const targetDoor = rec.doorsOpen ? 1 : 0;
+      if (Math.abs(rec.rig.doorBlend - targetDoor) > 0.004) {
+        rec.rig.doorBlend += (targetDoor - rec.rig.doorBlend) * lerpSpeed;
+        keepTicking = true;
+        for (const d of rec.rig.leftDoors) {
+          d.rotation.y = -rec.rig.doorBlend * 1.05;
+        }
+        for (const d of rec.rig.rightDoors) {
+          d.rotation.y = rec.rig.doorBlend * 1.05;
+        }
+      }
+
+      const targetBonnet = rec.bonnetOpen ? 1 : 0;
+      if (rec.rig.bonnet && Math.abs(rec.rig.bonnetBlend - targetBonnet) > 0.004) {
+        rec.rig.bonnetBlend += (targetBonnet - rec.rig.bonnetBlend) * lerpSpeed;
+        keepTicking = true;
+        rec.rig.bonnet.rotation.x = -rec.rig.bonnetBlend * 0.88;
+      }
+
+      const targetBoot = rec.bootOpen ? 1 : 0;
+      if (rec.rig.boot && Math.abs(rec.rig.bootBlend - targetBoot) > 0.004) {
+        rec.rig.bootBlend += (targetBoot - rec.rig.bootBlend) * lerpSpeed;
+        keepTicking = true;
+        rec.rig.boot.rotation.x = rec.rig.bootBlend * 1.02;
+      }
+    });
+
+    return keepTicking;
+  }
+
   private requestRender(): void {
     if (this.disposed || this.rafId !== null) return;
-    this.rafId = window.requestAnimationFrame(() => {
+    this.rafId = window.requestAnimationFrame((nowMs) => {
       this.rafId = null;
       if (this.disposed) return;
+
+      const dt = this.lastTickMs > 0 ? Math.min(0.05, Math.max(0.001, (nowMs - this.lastTickMs) / 1000)) : 0.016;
+      this.lastTickMs = nowMs;
 
       if (this.cameraTransitioning) {
         this.camera.position.lerp(_camGoalPos, 0.16);
@@ -430,11 +561,15 @@ export class MeshCutterEngine {
         }
       }
 
+      const animating = this.stepAnimations(dt);
+
       this.orbitControls.update();
       this.renderer.render(this.scene, this.camera);
 
-      if (this.cameraTransitioning) {
+      if (this.cameraTransitioning || animating) {
         this.requestRender();
+      } else {
+        this.lastTickMs = 0;
       }
     });
   }
@@ -477,7 +612,11 @@ export class MeshCutterEngine {
 
     let hitMesh: THREE.Mesh | null = null;
     for (const h of hits) {
-      if ((h.object as THREE.Mesh).isMesh && h.object.visible) {
+      if (
+        (h.object as THREE.Mesh).isMesh &&
+        h.object.visible &&
+        !h.object.userData?.isAnimeOutline
+      ) {
         hitMesh = h.object as THREE.Mesh;
         break;
       }
@@ -499,64 +638,15 @@ export class MeshCutterEngine {
     return this.files.size;
   }
 
-  public async addUploadedFile(
+  private mountModelIntoWorkbench(
+    rawModel: THREE.Object3D,
+    cleanName: string,
     fileName: string,
-    buffer: ArrayBuffer,
     format: UploadedAssetFormat,
-    mimeType = 'image/png',
-  ): Promise<CutterFileSummary> {
-    if (this.files.size >= MAX_CUTTER_FILES) {
-      throw new Error(`Maximum of ${MAX_CUTTER_FILES} files reached in workshop.`);
-    }
-
-    let rawModel: THREE.Object3D;
-
-    if (format === 'glb' || format === 'gltf') {
-      const gltf = await new Promise<{ scene: THREE.Group }>((resolve, reject) => {
-        this.gltfLoader.parse(
-          buffer.slice(0),
-          '',
-          (res) => resolve(res),
-          (err) => reject(err instanceof Error ? err : new Error('Invalid GLB/GLTF file')),
-        );
-      });
-      rawModel = gltf.scene;
-    } else if (format === 'obj') {
-      const text = new TextDecoder().decode(buffer);
-      rawModel = this.objLoader.parse(text);
-    } else if (format === 'fbx') {
-      rawModel = this.fbxLoader.parse(buffer.slice(0), '');
-    } else if (format === 'stl') {
-      const geo = this.stlLoader.parse(buffer.slice(0));
-      geo.computeVertexNormals();
-      const mat = new THREE.MeshStandardMaterial({
-        color: 0xcbd5e1,
-        metalness: 0.35,
-        roughness: 0.4,
-      });
-      rawModel = new THREE.Mesh(geo, mat);
-    } else {
-      const blob = new Blob([buffer], { type: mimeType });
-      const url = URL.createObjectURL(blob);
-      const tex = await new Promise<THREE.Texture>((resolve, reject) => {
-        new THREE.TextureLoader().load(url, resolve, undefined, reject);
-      });
-      URL.revokeObjectURL(url);
-      tex.colorSpace = THREE.SRGBColorSpace;
-      const img = tex.image as { width?: number; height?: number };
-      const aspect = img?.width && img?.height ? img.width / img.height : 1.4;
-      const h = 3.2;
-      rawModel = new THREE.Mesh(
-        new THREE.PlaneGeometry(h * aspect, h),
-        new THREE.MeshStandardMaterial({
-          map: tex,
-          side: THREE.DoubleSide,
-          roughness: 0.65,
-          metalness: 0.05,
-        }),
-      );
-    }
-
+    animations: THREE.AnimationClip[],
+    animeStyle: boolean,
+    skipNormalization = false,
+  ): CutterFileSummary {
     // Strip embedded cameras or lights
     const stripList: THREE.Object3D[] = [];
     rawModel.traverse((c) => {
@@ -566,24 +656,25 @@ export class MeshCutterEngine {
     });
     stripList.forEach((c) => c.parent?.remove(c));
 
-    // Normalize scale & center bottom at root local (0, 0, 0)
-    rawModel.updateMatrixWorld(true);
-    computeTightVertexBounds(rawModel, _tmpBox);
-    _tmpBox.getSize(_tmpSize);
-    const maxDim = Math.max(_tmpSize.x, _tmpSize.y, _tmpSize.z, 0.001);
-    if (maxDim < 0.6) {
-      rawModel.scale.multiplyScalar(3.6 / maxDim);
-    } else if (maxDim > 80) {
-      rawModel.scale.multiplyScalar(40 / maxDim);
+    if (!skipNormalization) {
+      rawModel.updateMatrixWorld(true);
+      computeTightVertexBounds(rawModel, _tmpBox);
+      _tmpBox.getSize(_tmpSize);
+      const maxDim = Math.max(_tmpSize.x, _tmpSize.y, _tmpSize.z, 0.001);
+      if (maxDim < 0.6) {
+        rawModel.scale.multiplyScalar(3.6 / maxDim);
+      } else if (maxDim > 80) {
+        rawModel.scale.multiplyScalar(40 / maxDim);
+      }
+      rawModel.updateMatrixWorld(true);
     }
-    rawModel.updateMatrixWorld(true);
 
     const pivot = new THREE.Group();
     pivot.add(rawModel);
     computeTightVertexBounds(pivot, _tmpBox);
     _tmpBox.getCenter(_tmpCenter);
-    rawModel.position.x -= _tmpCenter.x;
-    rawModel.position.z -= _tmpCenter.z;
+    rawModel.position.x -= _centerOffset(_tmpCenter.x);
+    rawModel.position.z -= _centerOffset(_tmpCenter.z);
     rawModel.position.y -= _tmpBox.min.y;
     rawModel.updateMatrixWorld(true);
 
@@ -591,16 +682,13 @@ export class MeshCutterEngine {
     const id = `cut-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
     const fileNumber = this.nextFileNumber;
     this.nextFileNumber += 1;
-    const cleanName = fileName.replace(/\.[^.]+$/, '');
     root.name = `#${fileNumber} ${cleanName}`;
     root.add(pivot);
 
-    // Measure original local bounding box before positioning in scene
     root.updateMatrixWorld(true);
     const origBox = computeTightVertexBounds(root, new THREE.Box3()).clone();
     origBox.getSize(_tmpSize);
 
-    // Position side-by-side cleanly if other files already exist so user can immediately drag near/onto them
     if (this.fileOrder.length > 0) {
       const lastId = this.fileOrder[this.fileOrder.length - 1];
       const lastRec = this.files.get(lastId);
@@ -615,7 +703,6 @@ export class MeshCutterEngine {
       }
     }
 
-    // Index all meshes and cache original uncropped geometries & root-local transforms
     root.updateMatrixWorld(true);
     const rootInv = new THREE.Matrix4().copy(root.matrixWorld).invert();
     const meshes: MeshEntry[] = [];
@@ -627,7 +714,6 @@ export class MeshCutterEngine {
         mesh.castShadow = true;
         mesh.receiveShadow = true;
 
-        // Clone material(s) so per-part highlight never mutates shared material references
         const rawMats = Array.isArray(mesh.material) ? mesh.material : [mesh.material];
         const clonedMats = rawMats.map((m) => {
           const cloned = m ? m.clone() : new THREE.MeshStandardMaterial({ color: 0x94a3b8 });
@@ -680,6 +766,31 @@ export class MeshCutterEngine {
       }
     });
 
+    const rig = detectRigPivots(root);
+    const hasCustomJoints =
+      rig.wheels.length > 0 ||
+      rig.fans.length > 0 ||
+      rig.leftDoors.length > 0 ||
+      rig.rightDoors.length > 0 ||
+      Boolean(rig.bonnet) ||
+      Boolean(rig.boot);
+
+    let mixer: THREE.AnimationMixer | null = null;
+    // Play imported external GLB animations when present (and not already handled by procedural pivots)
+    const nonRigClips = animations.filter(
+      (c) => !['SpinWheelsAndFans', 'OpenDoors', 'OpenBonnet', 'OpenBoot'].includes(c.name),
+    );
+    if (nonRigClips.length > 0) {
+      mixer = new THREE.AnimationMixer(rawModel);
+      for (const clip of nonRigClips) {
+        mixer.clipAction(clip).play();
+      }
+    }
+
+    if (animeStyle) {
+      applyAnimeLook(root, true);
+    }
+
     const record: CutterFileRecord = {
       id,
       fileNumber,
@@ -694,6 +805,15 @@ export class MeshCutterEngine {
       cropBounds: { ...DEFAULT_CROP_BOUNDS },
       hiddenPartIds: new Set<string>(),
       undoStack: [],
+      animeStyle,
+      animations,
+      mixer,
+      rig,
+      spinActive: hasCustomJoints || nonRigClips.length > 0,
+      doorsOpen: false,
+      bonnetOpen: false,
+      bootOpen: false,
+      hasRigControls: hasCustomJoints || nonRigClips.length > 0,
     };
 
     this.scene.add(root);
@@ -703,8 +823,106 @@ export class MeshCutterEngine {
     this.selectFile(id);
     this.focusFile(id);
     this.emitFiles();
+    this.requestRender();
 
     return this.buildSummary(record);
+  }
+
+  public addRiggedForgeResult(
+    result: RiggedForgeResult,
+    animeStyle: boolean,
+  ): CutterFileSummary {
+    if (this.files.size >= MAX_CUTTER_FILES) {
+      throw new Error(`Maximum of ${MAX_CUTTER_FILES} files reached in workshop.`);
+    }
+    const cleanName = result.blueprint.title || 'Anime_Forged_Model';
+    const fileName = `${cleanName.toLowerCase().replace(/[^a-z0-9]+/g, '-')}.glb`;
+    return this.mountModelIntoWorkbench(
+      result.group,
+      cleanName,
+      fileName,
+      'glb',
+      result.animations,
+      animeStyle,
+      true,
+    );
+  }
+
+  public async addUploadedFile(
+    fileName: string,
+    buffer: ArrayBuffer,
+    format: UploadedAssetFormat,
+    mimeType = 'image/png',
+    animeStyle = false,
+  ): Promise<CutterFileSummary> {
+    if (this.files.size >= MAX_CUTTER_FILES) {
+      throw new Error(`Maximum of ${MAX_CUTTER_FILES} files reached in workshop.`);
+    }
+
+    let rawModel: THREE.Object3D;
+    let animations: THREE.AnimationClip[] = [];
+
+    if (format === 'glb' || format === 'gltf') {
+      const gltf = await new Promise<{ scene: THREE.Group; animations: THREE.AnimationClip[] }>(
+        (resolve, reject) => {
+          this.gltfLoader.parse(
+            buffer.slice(0),
+            '',
+            (res) => resolve({ scene: res.scene, animations: res.animations ?? [] }),
+            (err) => reject(err instanceof Error ? err : new Error('Invalid GLB/GLTF file')),
+          );
+        },
+      );
+      rawModel = gltf.scene;
+      animations = gltf.animations;
+    } else if (format === 'obj') {
+      const text = new TextDecoder().decode(buffer);
+      rawModel = this.objLoader.parse(text);
+    } else if (format === 'fbx') {
+      const fbx = this.fbxLoader.parse(buffer.slice(0), '');
+      rawModel = fbx;
+      animations = fbx.animations ?? [];
+    } else if (format === 'stl') {
+      const geo = this.stlLoader.parse(buffer.slice(0));
+      geo.computeVertexNormals();
+      const mat = new THREE.MeshStandardMaterial({
+        color: 0xcbd5e1,
+        metalness: 0.35,
+        roughness: 0.4,
+      });
+      rawModel = new THREE.Mesh(geo, mat);
+    } else {
+      const blob = new Blob([buffer], { type: mimeType });
+      const url = URL.createObjectURL(blob);
+      const tex = await new Promise<THREE.Texture>((resolve, reject) => {
+        new THREE.TextureLoader().load(url, resolve, undefined, reject);
+      });
+      URL.revokeObjectURL(url);
+      tex.colorSpace = THREE.SRGBColorSpace;
+      const img = tex.image as { width?: number; height?: number };
+      const aspect = img?.width && img?.height ? img.width / img.height : 1.4;
+      const h = 3.2;
+      rawModel = new THREE.Mesh(
+        new THREE.PlaneGeometry(h * aspect, h),
+        new THREE.MeshStandardMaterial({
+          map: tex,
+          side: THREE.DoubleSide,
+          roughness: 0.65,
+          metalness: 0.05,
+        }),
+      );
+    }
+
+    const cleanName = fileName.replace(/\.[^.]+$/, '');
+    return this.mountModelIntoWorkbench(
+      rawModel,
+      cleanName,
+      fileName,
+      format,
+      animations,
+      animeStyle,
+      false,
+    );
   }
 
   private buildSummary(rec: CutterFileRecord): CutterFileSummary {
@@ -741,6 +959,13 @@ export class MeshCutterEngine {
       canReset: !isFullCropBounds(rec.cropBounds) || rec.hiddenPartIds.size > 0,
       hasHiddenParts: rec.hiddenPartIds.size > 0,
       isCropped: !isFullCropBounds(rec.cropBounds),
+      animeStyle: rec.animeStyle,
+      hasRigControls: rec.hasRigControls,
+      spinActive: rec.spinActive,
+      doorsOpen: rec.doorsOpen,
+      bonnetOpen: rec.bonnetOpen,
+      bootOpen: rec.bootOpen,
+      clipCount: rec.animations.length,
     };
   }
 
@@ -750,6 +975,34 @@ export class MeshCutterEngine {
       .filter((r): r is CutterFileRecord => Boolean(r))
       .map((r) => this.buildSummary(r));
     this.callbacks.onFilesChanged?.(list);
+  }
+
+  public setAnimeStyle(fileId: string, enabled: boolean): void {
+    const rec = this.files.get(fileId);
+    if (!rec) return;
+    rec.animeStyle = enabled;
+    applyAnimeLook(rec.root, enabled);
+    this.emitFiles();
+    this.requestRender();
+  }
+
+  public setRigAnimationState(
+    fileId: string,
+    patch: {
+      spinActive?: boolean;
+      doorsOpen?: boolean;
+      bonnetOpen?: boolean;
+      bootOpen?: boolean;
+    },
+  ): void {
+    const rec = this.files.get(fileId);
+    if (!rec) return;
+    if (patch.spinActive !== undefined) rec.spinActive = patch.spinActive;
+    if (patch.doorsOpen !== undefined) rec.doorsOpen = patch.doorsOpen;
+    if (patch.bonnetOpen !== undefined) rec.bonnetOpen = patch.bonnetOpen;
+    if (patch.bootOpen !== undefined) rec.bootOpen = patch.bootOpen;
+    this.emitFiles();
+    this.requestRender();
   }
 
   private clearAllPartHighlights(): void {
@@ -897,7 +1150,6 @@ export class MeshCutterEngine {
     const cy = (minY + maxY) * 0.5;
     const cz = (minZ + maxZ) * 0.5;
 
-    // Position the slice preview box directly in world coordinates matching rec.root transform
     this.cropPreviewGroup.visible = true;
     this.cropPreviewGroup.position.copy(rec.root.position);
     this.cropPreviewGroup.quaternion.copy(rec.root.quaternion);
@@ -911,6 +1163,8 @@ export class MeshCutterEngine {
   }
 
   private rebuildMeshesForState(rec: CutterFileRecord): void {
+    stripAnimeOutlines(rec.root);
+
     for (const entry of rec.meshes) {
       const isHidden = rec.hiddenPartIds.has(entry.partId);
       if (isHidden) {
@@ -924,24 +1178,27 @@ export class MeshCutterEngine {
         }
         entry.mesh.geometry = entry.origGeo.clone();
         entry.mesh.visible = true;
-        continue;
+      } else {
+        const clipped = clipGeometryToCropBox(
+          entry.origGeo,
+          entry.meshToRoot,
+          rec.origBox,
+          rec.cropBounds,
+        );
+        if (entry.mesh.geometry !== entry.origGeo) {
+          entry.mesh.geometry.dispose();
+        }
+        if (clipped) {
+          entry.mesh.geometry = clipped;
+          entry.mesh.visible = true;
+        } else {
+          entry.mesh.geometry = new THREE.BufferGeometry();
+          entry.mesh.visible = false;
+        }
       }
 
-      const clipped = clipGeometryToCropBox(
-        entry.origGeo,
-        entry.meshToRoot,
-        rec.origBox,
-        rec.cropBounds,
-      );
-      if (entry.mesh.geometry !== entry.origGeo) {
-        entry.mesh.geometry.dispose();
-      }
-      if (clipped) {
-        entry.mesh.geometry = clipped;
-        entry.mesh.visible = true;
-      } else {
-        entry.mesh.geometry = new THREE.BufferGeometry();
-        entry.mesh.visible = false;
+      if (rec.animeStyle && entry.mesh.visible) {
+        rebuildAnimeOutlineForMesh(entry.mesh);
       }
     }
 
@@ -967,8 +1224,7 @@ export class MeshCutterEngine {
 
   public removeSubPart(fileId: string, partId: string): void {
     const rec = this.files.get(fileId);
-    if (!rec) return;
-    if (rec.hiddenPartIds.has(partId)) return;
+    if (!rec || rec.hiddenPartIds.has(partId)) return;
 
     rec.undoStack.push({
       cropBounds: { ...rec.cropBounds },
@@ -1054,40 +1310,6 @@ export class MeshCutterEngine {
     this.requestRender();
   }
 
-  public setFileTransform(
-    fileId: string,
-    patch: {
-      position?: [number, number, number];
-      rotationDeg?: [number, number, number];
-      scale?: [number, number, number];
-    },
-  ): void {
-    const rec = this.files.get(fileId);
-    if (!rec) return;
-    if (patch.position) {
-      rec.root.position.set(patch.position[0], patch.position[1], patch.position[2]);
-    }
-    if (patch.rotationDeg) {
-      rec.root.rotation.set(
-        THREE.MathUtils.degToRad(patch.rotationDeg[0]),
-        THREE.MathUtils.degToRad(patch.rotationDeg[1]),
-        THREE.MathUtils.degToRad(patch.rotationDeg[2]),
-      );
-    }
-    if (patch.scale) {
-      rec.root.scale.set(
-        Math.max(0.02, patch.scale[0]),
-        Math.max(0.02, patch.scale[1]),
-        Math.max(0.02, patch.scale[2]),
-      );
-    }
-    rec.root.updateMatrixWorld(true);
-    this.refreshSelectionHelper();
-    this.previewCropBox(fileId, rec.cropBounds);
-    this.emitFiles();
-    this.requestRender();
-  }
-
   public rotateFile90(fileId: string): void {
     const rec = this.files.get(fileId);
     if (!rec) return;
@@ -1148,6 +1370,7 @@ export class MeshCutterEngine {
       this.selectedPartId = null;
       this.cropPreviewGroup.visible = false;
     }
+    rec.mixer?.stopAllAction();
     this.scene.remove(rec.root);
     for (const entry of rec.meshes) {
       entry.origGeo.dispose();
@@ -1229,6 +1452,32 @@ export class MeshCutterEngine {
           return Boolean(rec && rec.visible);
         });
 
+    // If exporting a single rigged model as .glb, preserve hierarchy & AnimationClips!
+    if (format === 'glb' && targetIds.length === 1) {
+      const rec = this.files.get(targetIds[0]);
+      if (rec && rec.visible && rec.animations.length > 0 && isFullCropBounds(rec.cropBounds)) {
+        const clonedRoot = rec.root.clone(true);
+        stripAnimeOutlines(clonedRoot);
+        let meshCount = 0;
+        clonedRoot.traverse((c) => {
+          if ((c as THREE.Mesh).isMesh && c.visible) meshCount += 1;
+        });
+        if (meshCount > 0) {
+          const blob = await exportSceneGroupToBlob(clonedRoot, 'glb', rec.animations);
+          const safeBase =
+            (options?.baseName || rec.name || 'rigged-model')
+              .replace(/[^a-zA-Z0-9_-]+/g, '-')
+              .replace(/^-+|-+$/g, '')
+              .toLowerCase() || 'model';
+          return {
+            blob,
+            filename: `${safeBase}.glb`,
+            meshCount,
+          };
+        }
+      }
+    }
+
     const exportGroup = new THREE.Group();
     exportGroup.name = options?.baseName || 'Forge3D_Joined_Model';
 
@@ -1272,7 +1521,6 @@ export class MeshCutterEngine {
       throw new Error('No visible geometry left to export.');
     }
 
-    // Recenter combined bottom-center cleanly at (0, 0, 0) in exported file
     const center = combinedBox.getCenter(new THREE.Vector3());
     const offset = new THREE.Vector3(-center.x, -combinedBox.min.y, -center.z);
     exportGroup.traverse((child) => {
@@ -1284,10 +1532,11 @@ export class MeshCutterEngine {
     const blob = await exportSceneGroupToBlob(exportGroup, format);
     tempGeos.forEach((g) => g.dispose());
 
-    const safeBase = (options?.baseName || (targetIds.length > 1 ? 'joined-model' : 'cut-model'))
-      .replace(/[^a-zA-Z0-9_-]+/g, '-')
-      .replace(/^-+|-+$/g, '')
-      .toLowerCase() || 'model';
+    const safeBase =
+      (options?.baseName || (targetIds.length > 1 ? 'joined-model' : 'cut-model'))
+        .replace(/[^a-zA-Z0-9_-]+/g, '-')
+        .replace(/^-+|-+$/g, '')
+        .toLowerCase() || 'model';
 
     return {
       blob,
@@ -1310,6 +1559,7 @@ export class MeshCutterEngine {
     this.orbitControls.dispose();
 
     this.files.forEach((rec) => {
+      rec.mixer?.stopAllAction();
       for (const entry of rec.meshes) {
         entry.origGeo.dispose();
       }
@@ -1327,4 +1577,8 @@ export class MeshCutterEngine {
       this.container.removeChild(canvas);
     }
   }
+}
+
+function _centerOffset(v: number): number {
+  return Number.isFinite(v) ? v : 0;
 }

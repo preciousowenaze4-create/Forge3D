@@ -6,28 +6,36 @@ import {
   ArrowRight,
   ArrowUp,
   Box,
+  CarFront,
   Check,
+  DoorOpen,
   Download,
   Eye,
   EyeOff,
+  Flame,
   Hand,
   Layers,
   Magnet,
   Maximize2,
   MousePointerClick,
   Move,
+  Pause,
+  Play,
   Plus,
   RotateCcw,
   RotateCw,
   Scissors,
   Send,
+  Sparkles,
   Trash2,
   Undo2,
   Upload,
+  Wrench,
   ZoomIn,
   ZoomOut,
 } from 'lucide-react';
 import { UploadedAssetFormat } from '../types/scene';
+import { ForgeBlueprint } from '../types/forge';
 import {
   CutterFileSummary,
   CutterTool,
@@ -41,7 +49,9 @@ import {
   isFullCropBounds,
   triggerBlobDownload,
 } from '../three/meshCutter';
+import { buildRiggedModelFromBlueprint } from '../three/riggedForgeBuilder';
 import { AxisGizmoWidget } from './AxisGizmoWidget';
+import { CutterAiForgePanel } from './CutterAiForgePanel';
 
 const CUTTER_UPLOAD_INPUT_ID = 'forge-cutter-upload-input';
 
@@ -87,7 +97,7 @@ export const MeshCutterStudio: React.FC<MeshCutterStudioProps> = ({
   const [selectedFileId, setSelectedFileId] = useState<string | null>(null);
   const [selectedPartId, setSelectedPartId] = useState<string | null>(null);
   const [tool, setTool] = useState<CutterTool>('move');
-  const [panelMode, setPanelMode] = useState<'cut' | 'move'>('cut');
+  const [panelMode, setPanelMode] = useState<'forge' | 'cut' | 'move'>('forge');
   const [cutMethod, setCutMethod] = useState<'slice' | 'parts'>('slice');
   const [draftCrop, setDraftCrop] = useState<CropBounds>({ ...DEFAULT_CROP_BOUNDS });
   const [exportFormat, setExportFormat] = useState<ExportModelFormat>('glb');
@@ -282,6 +292,41 @@ export const MeshCutterStudio: React.FC<MeshCutterStudioProps> = ({
       setIsBusy(false);
     }
   };
+
+  const handleForgedBlueprint = useCallback(
+    (bp: ForgeBlueprint, animeStyle: boolean) => {
+      const engine = engineRef.current;
+      if (!engine) return;
+      try {
+        const rigged = buildRiggedModelFromBlueprint(bp);
+        const summary = engine.addRiggedForgeResult(rigged, animeStyle);
+        showNotice(
+          `Forged #${summary.fileNumber} "${summary.name}"! Try Doors, Bonnet, Boot or Cut & Shorten.`,
+          3400,
+        );
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : 'Could not build forged model.';
+        showNotice(msg, 3400);
+      }
+    },
+    [showNotice],
+  );
+
+  const handleLoadedRemoteGlb = useCallback(
+    async (fileName: string, buffer: ArrayBuffer, animeStyle: boolean) => {
+      const engine = engineRef.current;
+      if (!engine) return;
+      const summary = await engine.addUploadedFile(
+        fileName,
+        buffer,
+        'glb',
+        'model/gltf-binary',
+        animeStyle,
+      );
+      showNotice(`Loaded #${summary.fileNumber} onto workbench!`, 2800);
+    },
+    [showNotice],
+  );
 
   const handleHeaderTouchStart = (e: React.TouchEvent) => {
     const t = e.touches[0];
@@ -539,52 +584,86 @@ export const MeshCutterStudio: React.FC<MeshCutterStudioProps> = ({
             )}
           </div>
 
-          {/* Primary Tool Tabs: Cut & Shorten | Move & Join */}
-          <div className="px-2.5 py-2 border-b border-white/10 grid grid-cols-2 gap-1.5 shrink-0">
+          {/* Primary Tool Tabs: AI Forge | Cut & Shorten | Move & Join */}
+          <div className="px-2.5 py-2 border-b border-white/10 grid grid-cols-3 gap-1 shrink-0">
+            <button
+              type="button"
+              onClick={() => setPanelMode('forge')}
+              className={`h-8 rounded-lg text-[11px] font-bold flex items-center justify-center gap-1 cursor-pointer transition-colors ${
+                panelMode === 'forge'
+                  ? 'bg-amber-500 text-slate-950'
+                  : 'bg-[#121b27] text-slate-300 hover:text-white border border-white/8'
+              }`}
+            >
+              <Sparkles className="w-3.5 h-3.5" />
+              <span>AI Forge</span>
+            </button>
             <button
               type="button"
               onClick={() => setPanelMode('cut')}
-              className={`h-8 rounded-lg text-xs font-bold flex items-center justify-center gap-1.5 cursor-pointer transition-colors ${
+              className={`h-8 rounded-lg text-[11px] font-bold flex items-center justify-center gap-1 cursor-pointer transition-colors ${
                 panelMode === 'cut'
                   ? 'bg-cyan-500 text-slate-950'
                   : 'bg-[#121b27] text-slate-300 hover:text-white border border-white/8'
               }`}
             >
               <Scissors className="w-3.5 h-3.5" />
-              <span>Cut &amp; Shorten</span>
+              <span>Cut</span>
             </button>
             <button
               type="button"
               onClick={() => setPanelMode('move')}
-              className={`h-8 rounded-lg text-xs font-bold flex items-center justify-center gap-1.5 cursor-pointer transition-colors ${
+              className={`h-8 rounded-lg text-[11px] font-bold flex items-center justify-center gap-1 cursor-pointer transition-colors ${
                 panelMode === 'move'
                   ? 'bg-cyan-500 text-slate-950'
                   : 'bg-[#121b27] text-slate-300 hover:text-white border border-white/8'
               }`}
             >
               <Move className="w-3.5 h-3.5" />
-              <span>Move &amp; Join</span>
+              <span>Move/Join</span>
             </button>
           </div>
 
           {/* Scrollable Tool Content */}
-          <div className="flex-1 min-h-0 overflow-y-auto p-2.5 space-y-3">
-            {!selectedFile ? (
+          <div
+            className={
+              panelMode === 'forge'
+                ? 'flex-1 min-h-0 flex flex-col p-2.5 overflow-hidden'
+                : 'flex-1 min-h-0 overflow-y-auto p-2.5 space-y-3'
+            }
+          >
+            {panelMode === 'forge' ? (
+              <CutterAiForgePanel
+                onForgedBlueprint={handleForgedBlueprint}
+                onLoadedRemoteGlb={handleLoadedRemoteGlb}
+                onNotice={showNotice}
+              />
+            ) : !selectedFile ? (
               <div className="h-full flex flex-col items-center justify-center text-center py-6 px-3 space-y-3">
                 <Box className="w-9 h-9 text-cyan-400/70" />
                 <div className="space-y-1">
                   <p className="text-xs font-semibold text-white">No file selected yet</p>
                   <p className="text-[11px] text-slate-400">
-                    Upload a GLB, GLTF, OBJ, FBX, or STL file to cut, shorten, or join up to 20 files together.
+                    Upload a GLB/GLTF/OBJ/FBX/STL file, or open AI Forge to turn any photo into an animated anime 3D model.
                   </p>
                 </div>
-                <label
-                  htmlFor={CUTTER_UPLOAD_INPUT_ID}
-                  className="px-4 py-2 rounded-xl bg-cyan-500 hover:bg-cyan-400 text-slate-950 text-xs font-bold flex items-center gap-1.5 cursor-pointer"
-                >
-                  <Upload className="w-3.5 h-3.5" />
-                  <span>Choose 3D Files</span>
-                </label>
+                <div className="flex items-center gap-2 flex-wrap justify-center">
+                  <label
+                    htmlFor={CUTTER_UPLOAD_INPUT_ID}
+                    className="px-3.5 py-2 rounded-xl bg-cyan-500 hover:bg-cyan-400 text-slate-950 text-xs font-bold flex items-center gap-1.5 cursor-pointer"
+                  >
+                    <Upload className="w-3.5 h-3.5" />
+                    <span>Choose Files</span>
+                  </label>
+                  <button
+                    type="button"
+                    onClick={() => setPanelMode('forge')}
+                    className="px-3.5 py-2 rounded-xl bg-amber-500 hover:bg-amber-400 text-slate-950 text-xs font-bold flex items-center gap-1.5 cursor-pointer"
+                  >
+                    <Sparkles className="w-3.5 h-3.5" />
+                    <span>AI Photo Forge</span>
+                  </button>
+                </div>
               </div>
             ) : panelMode === 'cut' ? (
               <div className="space-y-3">
@@ -1107,26 +1186,36 @@ export const MeshCutterStudio: React.FC<MeshCutterStudioProps> = ({
               <div className="absolute inset-0 flex items-center justify-center pointer-events-none p-4">
                 <div className="pointer-events-auto max-w-sm rounded-2xl bg-[#0d1520]/92 border border-cyan-500/30 p-5 text-center space-y-3 shadow-2xl">
                   <div className="w-11 h-11 rounded-xl bg-cyan-500/15 border border-cyan-400/35 flex items-center justify-center mx-auto">
-                    <Scissors className="w-5 h-5 text-cyan-300" />
+                    <Sparkles className="w-5 h-5 text-amber-300" />
                   </div>
                   <div className="space-y-1">
                     <h2
                       className="text-sm font-bold text-white"
                       style={{ fontFamily: 'var(--font-display)' }}
                     >
-                      Cut, Shorten &amp; Join up to 20 3D Files
+                      Photo-to-3D AI, Free Vault &amp; Cutter
                     </h2>
                     <p className="text-xs text-slate-300 leading-relaxed">
-                      Upload a GLB/OBJ/FBX/STL file, slice or tap parts to remove, save it, add another file to drag and join together, and re-download immediately.
+                      Upload a photo in AI Forge to generate animated anime cars/houses with opening doors &amp; engine fans, load 3,900+ free GitHub models, or upload up to 20 3D files to cut &amp; join.
                     </p>
                   </div>
-                  <label
-                    htmlFor={CUTTER_UPLOAD_INPUT_ID}
-                    className="inline-flex items-center gap-2 px-4 py-2 rounded-xl bg-cyan-500 hover:bg-cyan-400 text-slate-950 text-xs font-bold cursor-pointer"
-                  >
-                    <Upload className="w-4 h-4" />
-                    <span>Upload 3D Files</span>
-                  </label>
+                  <div className="flex items-center justify-center gap-2 flex-wrap">
+                    <button
+                      type="button"
+                      onClick={() => setPanelMode('forge')}
+                      className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-amber-500 hover:bg-amber-400 text-slate-950 text-xs font-bold cursor-pointer"
+                    >
+                      <Sparkles className="w-4 h-4" />
+                      <span>Open AI Forge</span>
+                    </button>
+                    <label
+                      htmlFor={CUTTER_UPLOAD_INPUT_ID}
+                      className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-cyan-500 hover:bg-cyan-400 text-slate-950 text-xs font-bold cursor-pointer"
+                    >
+                      <Upload className="w-4 h-4" />
+                      <span>Upload 3D</span>
+                    </label>
+                  </div>
                 </div>
               </div>
             )}
@@ -1150,6 +1239,107 @@ export const MeshCutterStudio: React.FC<MeshCutterStudioProps> = ({
                   >
                     Remove
                   </button>
+                )}
+              </div>
+            )}
+
+            {/* Bottom-Left Live Rig & Anime Look Controls */}
+            {selectedFile && (
+              <div className="absolute bottom-3 left-3 z-10 flex items-center gap-1.5 flex-wrap max-w-[calc(100%-175px)]">
+                <button
+                  type="button"
+                  onClick={() =>
+                    engineRef.current?.setAnimeStyle(selectedFile.id, !selectedFile.animeStyle)
+                  }
+                  className={`h-8 px-2.5 rounded-lg border text-[11px] font-bold flex items-center gap-1 shadow-lg cursor-pointer transition-colors ${
+                    selectedFile.animeStyle
+                      ? 'bg-fuchsia-500/25 border-fuchsia-400/60 text-fuchsia-200'
+                      : 'bg-[#0e1622]/92 hover:bg-[#172334] border-white/15 text-slate-200'
+                  }`}
+                  title="Toggle real Anime Cel-Shading & ink outlines"
+                >
+                  <Flame className="w-3.5 h-3.5" />
+                  <span>Anime</span>
+                </button>
+
+                {selectedFile.hasRigControls && (
+                  <>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        engineRef.current?.setRigAnimationState(selectedFile.id, {
+                          spinActive: !selectedFile.spinActive,
+                        })
+                      }
+                      className={`h-8 px-2.5 rounded-lg border text-[11px] font-bold flex items-center gap-1 shadow-lg cursor-pointer transition-colors ${
+                        selectedFile.spinActive
+                          ? 'bg-emerald-500/25 border-emerald-400/60 text-emerald-200'
+                          : 'bg-[#0e1622]/92 hover:bg-[#172334] border-white/15 text-slate-200'
+                      }`}
+                      title="Spin wheels, cooling fans, or GLB animations"
+                    >
+                      {selectedFile.spinActive ? (
+                        <Pause className="w-3.5 h-3.5" />
+                      ) : (
+                        <Play className="w-3.5 h-3.5" />
+                      )}
+                      <span>Spin</span>
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={() =>
+                        engineRef.current?.setRigAnimationState(selectedFile.id, {
+                          doorsOpen: !selectedFile.doorsOpen,
+                        })
+                      }
+                      className={`h-8 px-2.5 rounded-lg border text-[11px] font-bold flex items-center gap-1 shadow-lg cursor-pointer transition-colors ${
+                        selectedFile.doorsOpen
+                          ? 'bg-amber-500 text-slate-950 border-amber-400'
+                          : 'bg-[#0e1622]/92 hover:bg-[#172334] border-white/15 text-slate-200'
+                      }`}
+                      title="Open / Close Doors"
+                    >
+                      <DoorOpen className="w-3.5 h-3.5" />
+                      <span>Doors</span>
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={() =>
+                        engineRef.current?.setRigAnimationState(selectedFile.id, {
+                          bonnetOpen: !selectedFile.bonnetOpen,
+                        })
+                      }
+                      className={`h-8 px-2.5 rounded-lg border text-[11px] font-bold flex items-center gap-1 shadow-lg cursor-pointer transition-colors ${
+                        selectedFile.bonnetOpen
+                          ? 'bg-amber-500 text-slate-950 border-amber-400'
+                          : 'bg-[#0e1622]/92 hover:bg-[#172334] border-white/15 text-slate-200'
+                      }`}
+                      title="Open / Close Bonnet (shows engine bay & cooling fans)"
+                    >
+                      <Wrench className="w-3.5 h-3.5" />
+                      <span>Bonnet</span>
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={() =>
+                        engineRef.current?.setRigAnimationState(selectedFile.id, {
+                          bootOpen: !selectedFile.bootOpen,
+                        })
+                      }
+                      className={`h-8 px-2.5 rounded-lg border text-[11px] font-bold flex items-center gap-1 shadow-lg cursor-pointer transition-colors ${
+                        selectedFile.bootOpen
+                          ? 'bg-amber-500 text-slate-950 border-amber-400'
+                          : 'bg-[#0e1622]/92 hover:bg-[#172334] border-white/15 text-slate-200'
+                      }`}
+                      title="Open / Close Boot / Trunk"
+                    >
+                      <CarFront className="w-3.5 h-3.5" />
+                      <span>Boot</span>
+                    </button>
+                  </>
                 )}
               </div>
             )}
@@ -1191,7 +1381,7 @@ export const MeshCutterStudio: React.FC<MeshCutterStudioProps> = ({
             </div>
 
             {notice && (
-              <div className="absolute bottom-3 left-1/2 -translate-x-1/2 z-20 px-3 py-1.5 rounded-xl bg-[#0e1724]/95 border border-cyan-400/40 text-xs text-cyan-200 whitespace-nowrap shadow-xl">
+              <div className="absolute top-3 right-3 z-20 max-w-[80%] px-3 py-1.5 rounded-xl bg-[#0e1724]/95 border border-cyan-400/40 text-xs text-cyan-200 shadow-xl">
                 {notice}
               </div>
             )}

@@ -242,6 +242,7 @@ export type ExportModelFormat = 'glb' | 'obj' | 'stl';
 export async function exportSceneGroupToBlob(
   group: THREE.Object3D,
   format: ExportModelFormat,
+  animations?: THREE.AnimationClip[],
 ): Promise<Blob> {
   group.updateMatrixWorld(true);
 
@@ -262,11 +263,12 @@ export async function exportSceneGroupToBlob(
     return new Blob([bytes.slice().buffer], { type: 'application/octet-stream' });
   }
 
-  // Binary .glb export via GLTFExporter
+  // Binary .glb export via GLTFExporter (preserving keyframe AnimationClips when provided)
   const exporter = new GLTFExporter();
   const arrayBuffer = await exporter.parseAsync(group, {
     binary: true,
     onlyVisible: true,
+    ...(animations && animations.length > 0 ? { animations } : {}),
   });
 
   if (arrayBuffer instanceof ArrayBuffer) {

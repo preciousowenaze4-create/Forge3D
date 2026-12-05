@@ -5,6 +5,12 @@ import { fileURLToPath } from 'url';
 import { createServer as createViteServer } from 'vite';
 import { handleGeminiChatRequest, isGeminiConfigured } from './lib/geminiService.js';
 import {
+  handleForgeBlueprintRequest,
+  handleGitHubCatalogRequest,
+  handlePhotoToMeshRequest,
+  proxySafeGlbDownload,
+} from './lib/cutterAiService.js';
+import {
   ACCOUNT_COOKIE_NAME,
   formatAuthCookie,
   handleLoginRequest,
@@ -23,7 +29,7 @@ const isProd = process.env.NODE_ENV === 'production';
 async function startServer() {
   const app = express();
   app.set('trust proxy', true);
-  app.use(express.json({ limit: '12mb' }));
+  app.use(express.json({ limit: '16mb' }));
 
   app.get('/api/health', (_req: Request, res: Response) => {
     res.json({ ok: true, geminiConfigured: isGeminiConfigured() });
@@ -79,6 +85,55 @@ async function startServer() {
     }
     const result = await handleGeminiChatRequest(req.body);
     res.status(result.status).json(result.payload);
+  });
+
+  app.post('/api/cutter/forge-blueprint', async (req: Request, res: Response) => {
+    const session = verifyRequestAuth(req);
+    if (!session) {
+      res.status(401).json({ error: 'Please sign in first.' });
+      return;
+    }
+    const result = await handleForgeBlueprintRequest(req.body);
+    res.status(result.status).json(result.payload);
+  });
+
+  app.post('/api/cutter/photo-to-mesh', async (req: Request, res: Response) => {
+    const session = verifyRequestAuth(req);
+    if (!session) {
+      res.status(401).json({ error: 'Please sign in first.' });
+      return;
+    }
+    const result = await handlePhotoToMeshRequest(req.body);
+    res.status(result.status).json(result.payload);
+  });
+
+  app.get('/api/cutter/github-catalog', async (req: Request, res: Response) => {
+    const session = verifyRequestAuth(req);
+    if (!session) {
+      res.status(401).json({ error: 'Please sign in first.' });
+      return;
+    }
+    const category = String(req.query.category ?? 'cars');
+    const query = String(req.query.q ?? '');
+    const result = await handleGitHubCatalogRequest(category, query);
+    res.status(result.status).json(result.payload);
+  });
+
+  app.get('/api/cutter/proxy-glb', async (req: Request, res: Response) => {
+    const session = verifyRequestAuth(req);
+    if (!session) {
+      res.status(401).json({ error: 'Please sign in first.' });
+      return;
+    }
+    const url = String(req.query.url ?? '');
+    const dl = await proxySafeGlbDownload(url);
+    if (!dl.ok || !dl.buffer) {
+      res.status(dl.status).json({ error: dl.error || 'Failed to fetch GLB.' });
+      return;
+    }
+    res.setHeader('Content-Type', 'model/gltf-binary');
+    res.setHeader('Cache-Control', 'public, max-age=3600');
+    res.send(dl.buffer);
   });
 
   if (!isProd) {
